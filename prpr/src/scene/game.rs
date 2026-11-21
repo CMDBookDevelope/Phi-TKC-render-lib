@@ -1937,7 +1937,7 @@ impl Scene for GameScene {
         // 噪域 normally sits above the chart but below the HUD. `blockAreaUi`
         // flips the last two layers, drawing the HUD on the screen after the
         // 噪域 pass instead of into the chart target.
-        let has_block_effect = !self.chart.block_areas.is_empty();
+        let has_block_effect = self.res.config.ui_block_area && self.chart.has_block_areas();
         let ui_above_block = has_block_effect && self.res.config.block_area_ui;
         let res = &mut self.res;
         let asp = ui.viewport.2 as f32 / ui.viewport.3 as f32;
@@ -2079,7 +2079,13 @@ impl Scene for GameScene {
         } else {
             self.bad_notes.retain(|dummy| dummy.render(res));
             if (!has_block_effect || res.config.hdr_output) && res.config.particle && res.config.hit_effect_enabled {
-                res.emitter.draw(dt);
+                // The legacy SDR pipeline preserves destination alpha. On a
+                // blank background that masks hits to existing note coverage.
+                if res.config.transparent_background {
+                    res.emitter.draw_to_layer(dt);
+                } else {
+                    res.emitter.draw(dt);
+                }
             }
         }
         drop(res);
@@ -2291,7 +2297,13 @@ impl Scene for GameScene {
                         render_target: self.res.camera.render_target,
                         ..Default::default()
                     });
-                    self.res.emitter.draw(dt);
+                    // This replay draws directly over the resolved block pass;
+                    // its transparent pixels need hit coverage too.
+                    if self.res.config.transparent_background {
+                        self.res.emitter.draw_to_layer(dt);
+                    } else {
+                        self.res.emitter.draw(dt);
+                    }
                 }
                 if !self.res.no_effect {
                     // Chart effects are authored in a +y camera.

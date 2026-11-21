@@ -636,7 +636,13 @@ impl Resource {
     }
 
     pub fn update_size(&mut self, vp: (i32, i32, i32, i32)) -> bool {
-        if self.last_vp == vp {
+        let has_block_effect = self.has_block_effect && self.config.ui_block_area;
+        let needs_chart_target = self.config.hdr_output || !self.no_effect || self.config.sample_count != 1 || has_block_effect;
+        let needs_hdr_block_target = self.config.hdr_output && has_block_effect;
+        if self.last_vp == vp
+            && self.chart_target.is_some() == needs_chart_target
+            && self.hdr_block_target.is_some() == needs_hdr_block_target
+        {
             return false;
         }
         self.last_vp = vp;
@@ -644,7 +650,7 @@ impl Resource {
         if width <= 0 || height <= 0 {
             return false;
         }
-        if self.config.hdr_output || !self.no_effect || self.config.sample_count != 1 || self.has_block_effect {
+        if needs_chart_target {
             let size = (width as u32, height as u32);
             self.chart_target = Some(if self.config.hdr_output {
                 MSRenderTarget::new_hdr(size, self.config.sample_count)
@@ -653,6 +659,8 @@ impl Resource {
             } else {
                 MSRenderTarget::new(size, self.config.sample_count)
             });
+        } else {
+            self.chart_target = None;
         }
         if self.config.hdr_output {
             let size = (width as u32, height as u32);
@@ -671,7 +679,13 @@ impl Resource {
                 } else {
                     [None, None]
                 };
-                self.hdr_block_target = self.has_block_effect.then(|| MSRenderTarget::new_hdr(size, 1));
+            }
+            // Keep this independent of scene-target resizing: switching ba OFF
+            // at the same viewport must drop the HDR layer, not retain old pixels.
+            if !has_block_effect {
+                self.hdr_block_target = None;
+            } else if self.hdr_block_target.as_ref().map(MSRenderTarget::dimensions) != Some(size) {
+                self.hdr_block_target = Some(MSRenderTarget::new_hdr(size, 1));
             }
         } else {
             self.background_target = None;

@@ -382,6 +382,8 @@ pub struct Config {
     pub ui_name: bool,
     pub ui_level: bool,
     pub ui_line: bool,
+    /// Render 噪域 (`blockAreaList`/ba), independently of ordinary chart effects.
+    pub ui_block_area: bool,
     pub ui_pb: bool,
     pub ui_pause: bool,
 }
@@ -467,6 +469,7 @@ impl Default for Config {
             ui_name: true,
             ui_level: true,
             ui_line: true,
+            ui_block_area: true,
             ui_pb: true,
             ui_pause: true,
         }
@@ -493,5 +496,49 @@ impl Config {
     #[inline]
     pub fn flip_x(&self) -> bool {
         self.flid_x || self.has_mod(Mods::FLIP_X)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Config;
+
+    #[test]
+    fn block_area_defaults_on_for_legacy_configs() {
+        assert!(Config::default().ui_block_area);
+        let legacy: Config = serde_json::from_str(r#"{"uiLine":false,"disableEffect":true}"#).unwrap();
+        assert!(legacy.ui_block_area);
+        assert!(!legacy.ui_line);
+        assert!(legacy.disable_effect);
+    }
+
+    #[test]
+    fn block_area_toggle_round_trips_independently() {
+        for enabled in [false, true] {
+            let config: Config = serde_json::from_value(serde_json::json!({
+                "uiBlockArea": enabled,
+                "blockAreaUi": true,
+                "disableEffect": false,
+                "particle": true,
+                "hitEffectEnabled": true,
+                "rhythmAnalysis": true,
+                "rhythmSpeed": 2.5,
+                "autoplay": true,
+                "noteSpeedFactor": 1.75
+            })).unwrap();
+            assert_eq!(config.ui_block_area, enabled);
+            assert!(config.block_area_ui);
+            assert!(!config.disable_effect);
+            assert!(config.particle && config.hit_effect_enabled);
+            assert!(config.rhythm_analysis);
+            assert_eq!(config.rhythm_speed, 2.5);
+            assert_eq!(config.autoplay, Some(true));
+            assert_eq!(config.note_speed_factor, 1.75);
+            let json = serde_json::to_value(&config).unwrap();
+            assert_eq!(json["uiBlockArea"], enabled);
+            assert!(!json.as_object().unwrap().contains_key("ui_block_area"));
+            let restored: Config = serde_json::from_value(json).unwrap();
+            assert_eq!(restored.ui_block_area, enabled);
+        }
     }
 }
