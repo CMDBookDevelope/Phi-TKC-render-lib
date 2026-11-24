@@ -1864,11 +1864,17 @@ impl Scene for GameScene {
         self.res.judge_line_color.a *= self.res.alpha;
         self.chart.update(&mut self.res);
         let res = &mut self.res;
-        if res.config.interactive && is_key_pressed(KeyCode::Space) {
+        if res.config.interactive && (is_key_pressed(KeyCode::Space) || is_key_pressed(KeyCode::Escape)) {
             if tm.paused() {
-                if matches!(self.state, State::Playing) {
-                    self.music.play()?;
-                    tm.resume();
+                match self.state {
+                    State::Playing => {
+                        self.music.play()?;
+                        tm.resume();
+                    }
+                    // A chart with a negative offset can pause before the song
+                    // starts. Let the normal state transition start the music.
+                    State::BeforeMusic => tm.resume(),
+                    _ => {}
                 }
             } else if matches!(self.state, State::Playing | State::BeforeMusic) {
                 if !self.music.paused() {
