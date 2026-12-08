@@ -94,10 +94,10 @@ fn f32_one() -> f32 {
 #[serde(rename_all = "camelCase")]
 struct RPEEvent<T = f32> {
     /// RPE 的绑定组 ID：相同非 0 值的事件在编辑器中被关联（链式编辑）。
-    /// 它只用于 RPE 标记，对谱面读取与播放没有任何影响，因此这里仅解析存档。
+    /// 它可以是小数，仅用于 RPE 编辑器，不参与播放。
     #[serde(default)]
     #[allow(dead_code)]
-    linkgroup: i32,
+    linkgroup: f32,
     #[serde(default = "f32_zero")]
     easing_left: f32,
     #[serde(default = "f32_one")]
@@ -146,7 +146,7 @@ struct RPESpeedEvent {
     /// 见 `RPEEvent::linkgroup`：仅 RPE 编辑器标记用，读取时不使用。
     #[serde(default)]
     #[allow(dead_code)]
-    linkgroup: i32,
+    linkgroup: f32,
     start_time: Triple,
     end_time: Triple,
     start: f32,
@@ -846,6 +846,24 @@ mod tests {
             "startTime": [0, 0, 1], "endTime": [2, 0, 1], "start": value,
             "end": value, "easingType": 1
         }])
+    }
+
+    #[test]
+    fn linkgroup_accepts_fractional_integer_and_missing_values() {
+        for (linkgroup, expected) in [(Some(serde_json::json!(1.25)), 1.25),
+                                      (Some(serde_json::json!(2)), 2.), (None, 0.)] {
+            let mut entry = serde_json::json!({
+                "startTime": [0, 0, 1], "endTime": [2, 0, 1],
+                "start": 1., "end": 2., "easingType": 1,
+            });
+            if let Some(value) = linkgroup {
+                entry["linkgroup"] = value;
+            }
+            let event: RPEEvent = serde_json::from_value(entry.clone()).unwrap();
+            let speed: RPESpeedEvent = serde_json::from_value(entry).unwrap();
+            assert_eq!(event.linkgroup, expected);
+            assert_eq!(speed.linkgroup, expected);
+        }
     }
 
     #[test]
