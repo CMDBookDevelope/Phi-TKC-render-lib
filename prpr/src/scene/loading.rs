@@ -58,31 +58,35 @@ impl LoadingScene {
     ) -> Result<Self> {
         async fn load(fs: &mut Box<dyn FileSystem>, path: &str) -> Result<(Texture2D, Texture2D)> {
             let image = image::load_from_memory(&fs.load_file(path).await?).context("Failed to decode image")?;
+            // Macroquad's upload API also limits each dimension to u16.
+            let limit = macroquad::miniquad::Texture::max_size(macroquad::window::miniquad_context())
+                .min(u16::MAX as u32);
+            anyhow::ensure!(
+                limit > 0 && image.width() > 0 && image.height() > 0,
+                "Invalid illustration or texture size"
+            );
+            let image = if image.width() > limit || image.height() > limit {
+                image.resize(limit, limit, image::imageops::FilterType::Triangle)
+            } else {
+                image
+            };
             let (w, h) = (image.width(), image.height());
-            let size = w as usize * h as usize;
-
-            let mut blurred_rgb = image.to_rgb8();
-            let mut vec = unsafe { Vec::from_raw_parts(std::mem::transmute(blurred_rgb.as_mut_ptr()), size, size) };
-            fastblur::gaussian_blur(&mut vec, w as _, h as _, 80.);
-            std::mem::forget(vec);
-            let mut blurred = Vec::with_capacity(size * 4);
-            for input in blurred_rgb.chunks_exact(3) {
-                //blurred.extend_from_slice(input);
-                let r = (input[0] as f32 * 0.77) as u8;
-                let g = (input[1] as f32 * 0.77) as u8;
-                let b = (input[2] as f32 * 0.77) as u8;
-                blurred.push(r);
-                blurred.push(g);
-                blurred.push(b);
-                blurred.push(255);
-            }
+            let mut blurred_rgb = image.to_rgb8().pixels().map(|pixel| pixel.0).collect::<Vec<_>>();
+            fastblur::gaussian_blur(&mut blurred_rgb, w as usize, h as usize, 80.);
+            let blurred: Vec<u8> = blurred_rgb
+                .into_iter()
+                .flat_map(|[r, g, b]| {
+                    [
+                        (f32::from(r) * 0.77) as u8,
+                        (f32::from(g) * 0.77) as u8,
+                        (f32::from(b) * 0.77) as u8,
+                        255,
+                    ]
+                })
+                .collect();
             Ok((
-                Texture2D::from_rgba8(w as _, h as _, &image.into_rgba8()),
-                Texture2D::from_image(&Image {
-                    width: w as _,
-                    height: h as _,
-                    bytes: blurred,
-                }),
+                Texture2D::from_rgba8(w as u16, h as u16, &image.into_rgba8()),
+                Texture2D::from_rgba8(w as u16, h as u16, &blurred),
             ))
         }
 
@@ -138,8 +142,14 @@ impl Scene for LoadingScene {
                     }
                     Some(game_scene) => {
                         self.load_task = None;
-                        self.next_scene =
-                            Some(game_scene.map_or_else(|e| NextScene::PopWithResult(Box::new(e)), |it| NextScene::Replace(Box::new(it))));
+                        self.next_scene = Some(match game_scene {
+                            Ok(scene) => NextScene::Replace(Box::new(scene)),
+                            // An offscreen LoadingScene can be the root. Its caller
+                            // handles the error directly, since there is no parent
+                            // scene to receive PopWithResult.
+                            Err(error) if self.target.is_some() => return Err(error),
+                            Err(error) => NextScene::PopWithResult(Box::new(error)),
+                        });
                         self.finish_time = tm.now() as f32 + BEFORE_TIME;
                         break;
                     }
