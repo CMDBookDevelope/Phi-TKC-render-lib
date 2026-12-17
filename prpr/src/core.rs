@@ -20,7 +20,9 @@ pub use block::{
     block_touch_blocked, touch_inset_world, BlockArea, BlockMoveEvent, BlockPhase, BlockRotateEvent, BlockScaleEvent, BlockTransform,
 };
 mod block_effect;
-pub use block_effect::{draw as draw_block_effect, Zone};
+pub use block_effect::{
+    draw as draw_block_effect, draw_touch_overlay as draw_block_touch_overlay, draw_with_touches as draw_block_effect_with_touches, Zone,
+};
 mod block_timeline;
 pub(crate) mod block_animation;
 pub(crate) mod block_skin;

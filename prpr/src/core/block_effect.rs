@@ -6,7 +6,7 @@
 //! Native red fill, edge, glow, refraction, disabled sparkle and Ready shine use
 //! the resolved scene supplied by GameScene. Chart-time input stays in the draw
 //! uniform because macroquad replaces _Time with its wall clock.
-//! Touch/hover SDF rendering needs live touch state and is omitted here.
+//! Touch/hover uses the native screen-space sprite mask, SDF and shine.
 //! RPEN's custom material path remains in block_skin.rs.
 use super::{BlockArea, BlockPhase, Vector};
 use macroquad::miniquad::{BlendFactor, BlendState, BlendValue, Equation, PipelineParams, TextureWrap, UniformType};
@@ -15,6 +15,8 @@ use std::cell::RefCell;
 
 #[path = "block_effect_mask.rs"]
 mod mask;
+#[path = "block_touch.rs"]
+mod touch;
 
 /// One standard BA rectangle resolved using the existing chart model.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -69,6 +71,8 @@ struct Effect {
     size: (u16, u16),
     uploaded: Option<u64>,
     uploaded_aux: Option<u64>,
+    touch: touch::TouchMask,
+    had_hover: bool,
 }
 
 thread_local! {
@@ -89,6 +93,12 @@ fn tex(bytes: &[u8], wrap: TextureWrap) -> Texture2D {
 
 fn create() -> Effect {
     let blend = BlendState::new(Equation::Add, BlendFactor::One, BlendFactor::OneMinusValue(BlendValue::SourceAlpha));
+    // Vec4 slots keep the Vulkan std140 array stride identical to the CPU
+    // uniform layout. Both shader stages declare this same block order.
+    let mut uniforms = vec![("touch_settings".to_owned(), UniformType::Float4)];
+    uniforms.extend((0..10).map(|i| (format!("touch_positions[{i}]"), UniformType::Float4)));
+    uniforms.push(("chart_time".to_owned(), UniformType::Float1));
+    uniforms.push(("touch_only".to_owned(), UniformType::Float1));
     let material = load_material(
         shader::VERTEX,
         shader::FRAGMENT,
@@ -98,10 +108,10 @@ fn create() -> Effect {
                 alpha_blend: Some(blend),
                 ..Default::default()
             },
-            uniforms: vec![("chart_time".to_owned(), UniformType::Float1)],
+            uniforms,
             // Macroquad reserves image slots 0/1 for Texture/_ScreenTexture.
-            // Custom slots 2..6 map to Vulkan sampler bindings 3..7.
-            textures: ["uMasks", "uDisplaceTex", "uSparkTex", "uScene", "uAuxMasks"]
+            // Custom slots 2..7 map to Vulkan sampler bindings 3..8.
+            textures: ["uMasks", "uDisplaceTex", "uSparkTex", "uScene", "uAuxMasks", "uNoiseTex"]
                 .into_iter()
                 .map(str::to_owned)
                 .collect(),
@@ -110,6 +120,7 @@ fn create() -> Effect {
     .expect("native block effect material");
     material.set_texture("uDisplaceTex", tex(include_bytes!("../../assets/blockarea/BlockNoise1.png"), TextureWrap::Mirror));
     material.set_texture("uSparkTex", tex(include_bytes!("../../assets/blockarea/PointNoise.png"), TextureWrap::Repeat));
+    material.set_texture("uNoiseTex", tex(include_bytes!("../../assets/blockarea/FD_Noise_00000.png"), TextureWrap::Mirror));
     let mask = Texture2D::from_rgba8(1, 1, &[0; 4]);
     let aux = Texture2D::from_rgba8(1, 1, &[0; 4]);
     Effect {
@@ -121,20 +132,76 @@ fn create() -> Effect {
         size: (0, 0),
         uploaded: None,
         uploaded_aux: None,
+        touch: touch::TouchMask::default(),
+        had_hover: false,
     }
 }
 
 /// Draw over the resolved chart. The scene texture supplies native refraction.
 pub fn draw(zones: &[Zone], aspect: f32, viewport: (i32, i32, i32, i32), scene: Texture2D, time: f32, dst: (f32, f32, f32, f32)) {
-    if zones.is_empty() || viewport.2 <= 0 || viewport.3 <= 0 || std::env::var_os("PRPR_BLOCK_OFF").is_some() {
+    draw_with_touches(zones, aspect, viewport, scene, time, dst, &[], false);
+}
+
+/// Live contacts use viewport-local bottom-left screen UV, before chart flips.
+/// Simple mode keeps the sprite's red glow and skips the hover SDF noise.
+/// Finish with `draw_touch_overlay` after RPEN's screen-compositing passes.
+pub fn draw_with_touches(
+    zones: &[Zone],
+    aspect: f32,
+    viewport: (i32, i32, i32, i32),
+    scene: Texture2D,
+    time: f32,
+    dst: (f32, f32, f32, f32),
+    touches: &[(u64, Vec2)],
+    simple: bool,
+) {
+    if viewport.2 <= 0 || viewport.3 <= 0 || std::env::var_os("PRPR_BLOCK_OFF").is_some() {
         return;
     }
     EFFECT.with(|slot| {
         let mut guard = slot.borrow_mut();
+        if zones.is_empty() && touches.is_empty() && !guard.as_ref().is_some_and(|effect| effect.had_hover) {
+            return;
+        }
         let effect = guard.get_or_insert_with(create);
         effect
             .masks
             .render_displaced(viewport.2 as usize, viewport.3 as usize, aspect, zones, time);
+        // Animation uses real time so a release also fades while chart time is
+        // paused. It remains independent of note particles and judgement.
+        effect.touch.update_fingers(touches, get_time() as f32);
+        let hover = effect.touch.visible();
+        if hover || effect.had_hover {
+            // Clear on the final fade frame as well, even if the geometry and
+            // Ready masks were cached, to avoid leaving a stale red footprint.
+            for pixel in effect.masks.aux_rgba.chunks_exact_mut(4) {
+                pixel[3] = 0;
+            }
+            let width = effect.masks.width / 2;
+            let height = effect.masks.height / 2;
+            let screen_aspect = viewport.2 as f32 / viewport.3 as f32;
+            if let Some((min, max)) = effect.touch.bounds(screen_aspect) {
+                let x0 = (min.x * width as f32).floor().max(0.) as usize;
+                let y0 = (min.y * height as f32).floor().max(0.) as usize;
+                let x1 = (max.x * width as f32).ceil().min(width as f32) as usize;
+                let y1 = (max.y * height as f32).ceil().min(height as f32) as usize;
+                for y in y0..y1 {
+                    for x in x0..x1 {
+                        let value = effect
+                            .touch
+                            .sample(vec2((x as f32 + 0.5) / width as f32, (y as f32 + 0.5) / height as f32), screen_aspect);
+                        for dy in 0..2 {
+                            for dx in 0..2 {
+                                let i = ((y * 2 + dy) * effect.masks.width + x * 2 + dx) * 4 + 3;
+                                effect.masks.aux_rgba[i] = value;
+                            }
+                        }
+                    }
+                }
+            }
+            effect.masks.aux_revision = effect.masks.aux_revision.wrapping_add(1);
+        }
+        effect.had_hover = hover;
         let size = (effect.masks.width as u16, effect.masks.height as u16);
         let resized = effect.size != size;
         if resized {
@@ -164,11 +231,49 @@ pub fn draw(zones: &[Zone], aspect: f32, viewport: (i32, i32, i32, i32), scene: 
         effect.uploaded = Some(effect.masks.revision);
         effect.uploaded_aux = Some(effect.masks.aux_revision);
         effect.material.set_uniform("chart_time", time);
+        effect.material.set_uniform("touch_only", 0_f32);
+        let screen_aspect = viewport.2 as f32 / viewport.3 as f32;
+        let shine = (0.63 + 0.37 * ((time * 43.).sin() * 0.5 + 0.5)) * 2.;
+        effect
+            .material
+            .set_uniform("touch_settings", vec4(touches.len().min(10) as f32, u8::from(simple) as f32, screen_aspect, shine));
+        for (i, (_, position)) in touches.iter().take(10).enumerate() {
+            effect
+                .material
+                .set_uniform(&format!("touch_positions[{i}]"), vec4(position.x * screen_aspect, position.y, 0., 0.));
+        }
         effect.material.set_texture("uMasks", effect.mask);
         effect.material.set_texture("uAuxMasks", effect.aux);
         effect.material.set_texture("uScene", scene);
         gl_use_material(effect.material);
         // A single quad retains the native UV interpolation for point noise.
+        draw_texture_ex(
+            effect.white,
+            dst.0,
+            dst.1,
+            WHITE,
+            DrawTextureParams {
+                dest_size: Some(vec2(dst.2, dst.3)),
+                ..Default::default()
+            },
+        );
+        gl_use_default_material();
+    });
+}
+
+/// Additive screen-space feedback above standard and RPEN BA materials.
+/// Reuses this frame's hover upload without changing the custom skin protocol.
+pub fn draw_touch_overlay(dst: (f32, f32, f32, f32)) {
+    if std::env::var_os("PRPR_BLOCK_OFF").is_some() {
+        return;
+    }
+    EFFECT.with(|slot| {
+        let guard = slot.borrow();
+        let Some(effect) = guard.as_ref().filter(|effect| effect.had_hover) else {
+            return;
+        };
+        effect.material.set_uniform("touch_only", 1_f32);
+        gl_use_material(effect.material);
         draw_texture_ex(
             effect.white,
             dst.0,
@@ -193,7 +298,10 @@ layout(set = 0, binding = 0) uniform Uniforms {
     mat4 Projection;
     mat4 Model;
     vec4 _Time;
+    vec4 touch_settings;
+    vec4 touch_positions[10];
     float chart_time;
+    float touch_only;
 };
 
 layout(location = 0) out vec2 uv;
@@ -207,7 +315,7 @@ void main() {
 
     // Adapted from Phira-Pro/Phira-Pro at
     // 3572792895ed4bff00b8cfe32860a74b5be70552, block_shader_full.frag.
-    // Vulkan GLSL uses the native red material with zero touch/hover inputs.
+    // Vulkan GLSL retains the native red material and screen-space touch terms.
     pub const FRAGMENT: &str = r#"#version 450 core
 layout(location = 0) in vec2 uv;
 layout(location = 1) in vec4 color;
@@ -216,7 +324,10 @@ layout(set = 0, binding = 0) uniform Uniforms {
     mat4 Projection;
     mat4 Model;
     vec4 _Time;
+    vec4 touch_settings;
+    vec4 touch_positions[10];
     float chart_time;
+    float touch_only;
 };
 
 layout(set = 0, binding = 3) uniform sampler2D uMasks;
@@ -224,6 +335,7 @@ layout(set = 0, binding = 4) uniform sampler2D uDisplaceTex;
 layout(set = 0, binding = 5) uniform sampler2D uSparkTex;
 layout(set = 0, binding = 6) uniform sampler2D uScene;
 layout(set = 0, binding = 7) uniform sampler2D uAuxMasks;
+layout(set = 0, binding = 8) uniform sampler2D uNoiseTex;
 
 layout(location = 0) out vec4 fragColor;
 
@@ -263,6 +375,76 @@ vec4 snapshotSample(vec2 uvv, vec2 screenSize) {
     vec2 size = max(floor(screenSize / 6.0), vec2(1.0));
     vec2 p = (floor(clamp(uvv, vec2(0.0), vec2(1.0)) * size) + 0.5) / size;
     return texture(uScene, p);
+}
+
+// The touch camera retains the native 1/8 grid in the auxiliary alpha channel.
+float hoverSample(vec2 screenUV) {
+    vec2 size = vec2(textureSize(uAuxMasks, 0)) * 0.5;
+    return texture(uAuxMasks, (floor(screenUV * size) + 0.5) / size).a;
+}
+
+float touchShine(vec2 screenUV) {
+    int count = int(touch_settings.x);
+    if (count == 0) { return 0.0; }
+    vec2 point = screenUV * vec2(touch_settings.z, 1.0);
+    float distance = 1.0;
+    for (int i = 0; i < count; i++) {
+        float nextDistance = length(point - touch_positions[i].xy);
+        float blend = max(0.47 - abs(distance - nextDistance), 0.0) / 0.47;
+        distance = min(distance, nextDistance) - blend * blend * 0.47 * 0.25;
+    }
+    return pow(1.0 - smoothstep(0.0, 0.5, distance), 0.41) * touch_settings.w;
+}
+
+// Hash and interpolated moving cells follow the native hover SDF constants.
+float touchHash(vec2 point) {
+    vec3 p = fract(point.xyx * 0.103100002);
+    p += dot(p, p.yxx + 33.3300018);
+    return fract((p.x + p.y) * p.x);
+}
+
+vec2 touchDirection(float step) {
+    return vec2(touchHash(vec2(step, 3.7)), touchHash(vec2(step, 9.1))) * 2.0 - 1.0;
+}
+
+vec2 touchCell(vec2 cell) {
+    return vec2(touchHash(cell), touchHash(cell.yx + 17.1700001));
+}
+
+vec3 touchColor(vec2 screenUV, vec2 screenSize, float hover) {
+    if (touch_settings.y > 0.5) {
+        return vec3(1.0, 0.0, 0.0) * smoothstep(0.0, 1.0, hover);
+    }
+    vec2 direction = normalize(vec2(1.0));
+    float dt = chart_time / 20.0 * 2.9;
+    vec2 displaceUV = screenUV * vec2(0.55, 0.3);
+    vec2 a = displaceUV + direction * dt;
+    vec2 b = displaceUV + vec2(-direction.y, direction.x) * dt;
+    a = (floor(a * screenSize / 8.0) * 8.0 + 4.0) / screenSize;
+    b = (floor(b * screenSize / 8.0) * 8.0 + 4.0) / screenSize;
+    float displaceA = texture(uDisplaceTex, a).r - 0.5;
+    float displaceB = texture(uDisplaceTex, b).r - 0.5;
+    vec2 offset = direction * displaceA + vec2(-direction.y, direction.x) * displaceB;
+    float displacedHover = hoverSample(screenUV + offset * 0.08);
+
+    float evolution = chart_time * 60.0;
+    float evolutionBlend = smoothstep(0.0, 1.0, fract(evolution));
+    vec2 noiseDirection = mix(touchDirection(floor(evolution)), touchDirection(floor(evolution) + 1.0), evolutionBlend);
+    vec2 noiseUV = screenUV * vec2(1.5, 1.46) + noiseDirection * 0.03;
+    vec2 noise = texture(uNoiseTex, noiseUV).rg - 0.5;
+    float noiseMask = smoothstep(0.48 - 1.0, 0.48 + 1.0, displacedHover);
+    float cellPixels = screenSize.y * 0.11;
+    vec2 grid = (screenUV + noise * 2.0 * cellPixels / screenSize) * screenSize / cellPixels;
+    float movement = chart_time * 9.3;
+    vec2 cell = floor(grid) + floor(movement);
+    vec2 point = mix(touchCell(cell), touchCell(cell + 1.0), smoothstep(0.0, 1.0, fract(movement)));
+    float sdf = smoothstep(0.34, 0.34 + 0.63, length(fract(grid) - point));
+    vec3 noiseColor = clamp(sdf * vec3(1.0, 0.0, 0.0) + sdf, 0.0, 1.0);
+    vec3 base = noiseMask * noiseColor;
+    vec3 glow = smoothstep(0.0, 1.0, displacedHover) * vec3(1.0, 0.0, 0.0);
+    vec3 low = 2.0 * base * glow;
+    vec3 high = 1.0 - 2.0 * (1.0 - base) * (1.0 - glow);
+    return clamp(mix(low, high, step(vec3(0.5), base)), 0.0, 1.0) + glow * 0.5;
 }
 
 // Phira-Pro DisabledBlock, composited beneath the active material.
@@ -357,6 +539,7 @@ vec4 fullActive(vec2 fieldUV, float time, vec2 screenSize, float fill, float edg
     vec3 fillCol = FILL_STRENGTH * (sparkOut - fillBase) + fillBase;
     vec3 edgeGlow = glowTerm * GLOW_COLOR + EDGE_COLOR * edgeA;
     vec3 outCol = fillCol * fill + edgeGlow;
+    outCol *= 1.0 + touchShine(sceneUV + off * DISPLACE_STRENGTH);
     // The reference relies on GL clamping gl_FragColor to [0, 1]; without that,
     // fill + edge can exceed 1 and `1 - alpha` goes negative, which crushes the
     // destination to black.
@@ -367,6 +550,13 @@ vec4 fullActive(vec2 fieldUV, float time, vec2 screenSize, float fill, float edg
 void main() {
     vec2 effectSize = vec2(textureSize(uMasks, 0));
     vec2 screenSize = vec2(textureSize(uScene, 0));
+    if (touch_only > 0.5) {
+        float hover = hoverSample(uv);
+        if (hover <= 0.0001) { discard; }
+        // Native hover contributes RGB with zero alpha over the resolved scene.
+        fragColor = vec4(touchColor(uv, screenSize, hover), 0.0) * color;
+        return;
+    }
     vec2 pxUV = (floor(uv * effectSize) + 0.5) / effectSize;
     vec4 mask = texture(uMasks, basePixelUV(uv, effectSize));
     float edge = texture(uMasks, pxUV).g;
