@@ -1,65 +1,22 @@
-//! 噪域 / ba (`blockAreaList`) effect — strict port of `ziheng18/noisepainter`.
+//! Standard BlockAreaList gameplay material adapted from Phira-Pro/Phira-Pro.
 //!
-//! The reference is the WebGL tool "噪域画笔" (<https://noisepainter.sling.cc.cd/>),
-//! whose fragment shader is the decompiled official Phigros block-area shader
-//! (GLSL ES 100, `docs/block-area/build_full_fragment.py`). Everything below
-//! mirrors it operation by operation:
-//!
-//!   * the mask is rasterised on the CPU over a grid of `screen / 8` cells
-//!     (official `blockPx = 8`), each cell is displaced by the noise texture
-//!     (`BlockCompose` pass, amplitude `0.1`), then upscaled 2x with nearest
-//!     sampling; six 9-grid dilation passes (`GLOW_W`) produce the edge ring
-//!     (`.g`) and the outer glow (`.b`), the fill mask is `.r`;
-//!   * the **disabled layer** (`.a`) is the fill of block areas that are not in
-//!     their active window: the reference's `disabledColor()` keeps the inner
-//!     fill (`uDisabledFillColor * uDisabledFillOpacity`) and drops the edge /
-//!     glow ring. Unlike the reference (which picks either layer per pixel),
-//!     this port always draws the disabled fill as the **base** and composites
-//!     the active layer over it, so the margin around an active block does not
-//!     punch a hole into the inactive blocks underneath;
-//!   * `displace.png` / `spark.png` / `noise.png` are the exact textures the
-//!     reference ships;
-//!   * the fragment shader keeps the official uniforms (`_EdgeColor`,
-//!     `_FillColor`, `_GlowColor`, `_SparkTint`, opacities, displace/spark
-//!     parameters) and the `One / OneMinusSrcAlpha` blend mode;
-//!   * the touch-hover / ready layers are skipped (`_TouchPosCount` is 0 for an
-//!     offline render), exactly like the reference does.
-//!
-//! Chart time uses a custom uniform because macroquad overwrites `_Time` with
-//! wall-clock time. Keeping it in the draw's uniform block also avoids a texture
-//! upload (and a synchronous queue wait on older Vulkan backends) every frame.
+//! Sources are fixed to 3572792895ed4bff00b8cfe32860a74b5be70552,
+//! prpr/src/core/block_shader.rs, block_shader_full.frag, and block_mask.rs.
+//! BlockNoise1.png and PointNoise.png come from assets/blockarea at that commit.
+//! Native red fill, edge, glow, refraction, disabled sparkle and Ready shine use
+//! the resolved scene supplied by GameScene. Chart-time input stays in the draw
+//! uniform because macroquad replaces _Time with its wall clock.
+//! Touch/hover SDF rendering needs live touch state and is omitted here.
+//! RPEN's custom material path remains in block_skin.rs.
 use super::{BlockArea, BlockPhase, Vector};
-use macroquad::models::{draw_mesh, Mesh, Vertex as MeshVertex};
-use macroquad::prelude::*;
 use macroquad::miniquad::{BlendFactor, BlendState, BlendValue, Equation, PipelineParams, TextureWrap, UniformType};
-use rayon::prelude::*;
+use macroquad::prelude::*;
 use std::cell::RefCell;
 
-// ---- `BASE_COLORS` / `BASE_FLOATS` from the reference ----------------------
-const EDGE_COLOR: [f32; 3] = [1., 0.33018857, 0.33018857];
-const FILL_COLOR: [f32; 3] = [0.7132075, 0.23549296, 0.23549296];
-const GLOW_COLOR: [f32; 3] = [1., 0.17924517, 0.17924517];
-const SPARK_TINT: [f32; 3] = [1., 0.28490567, 0.28490567];
-const EDGE_OPACITY: f32 = 0.8;
-const FILL_STRENGTH: f32 = 0.667;
-const FILL_OPACITY: f32 = 0.667;
-const GLOW_INTENSITY: f32 = 0.8;
-const SPARK_MAP_OPACITY: f32 = 5.69;
-const SPARK_HUE_SHIFT: f32 = 0.2;
-const SPARK_DISPLACE_INTENSITY: f32 = 2.39;
-const DISPLACE_BLEND_INTENSITY: f32 = 0.411;
-const DISPLACE_SPEED: f32 = 1.5;
-const DISPLACE_STRENGTH: f32 = 0.15;
-const BACKGROUND_PIXEL_SCALE: f32 = 6.;
-/// `blockPx` of the official game (one mask cell = 8 screen pixels).
-const BLOCK_PX: f32 = 8.;
+#[path = "block_effect_mask.rs"]
+mod mask;
 
-/// `GLOW_W[p] = (6 - p)^2.65 / sum(k^2.65)`, exactly as the reference computes.
-const GLOW_W: [f32; 6] = [
-    0.45856797, 0.28286122, 0.15658923, 0.07305908, 0.02494781, 0.00397469,
-];
-
-/// A block area resolved at one instant, in chart space.
+/// One standard BA rectangle resolved using the existing chart model.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Zone {
     pub center: Vector,
@@ -67,6 +24,8 @@ pub struct Zone {
     pub angle: f32,
     pub invert: bool,
     pub active: bool,
+    pub ready: bool,
+    pub opacity: f32,
 }
 
 impl Zone {
@@ -80,67 +39,36 @@ impl Zone {
         if half.x == 0. || half.y == 0. {
             return None;
         }
+        let active = phase == BlockPhase::Active;
         Some(Self {
             center: tr.center,
             half,
             angle: tr.rotation.to_radians(),
             invert: area.is_subtract,
-            active: phase == BlockPhase::Active,
+            active,
+            ready: !active && time < area.enable_time && time >= area.enable_time - 0.5,
+            opacity: if !active && !area.is_active(area.appear_time) {
+                ((time - area.appear_time) / 0.5).clamp(0., 1.) as f32
+            } else {
+                1.
+            },
         })
+    }
+
+    fn same_mask(&self, other: &Self) -> bool {
+        self == other
     }
 }
 
 struct Effect {
     material: Material,
+    masks: mask::Masks,
     mask: Texture2D,
-    displace: Texture2D,
-    spark: Texture2D,
+    aux: Texture2D,
     white: Texture2D,
-    grid_w: usize,
-    grid_h: usize,
-    tex_w: usize,
-    tex_h: usize,
-    /// Upload buffer; written in place so a frame does not need a 0.5 MB clone.
-    image: Image,
-    /// Copy of the bytes currently uploaded to the GPU (skips redundant uploads).
-    last_upload: Vec<u8>,
-    /// bitset of the active fill (used by the dilation).
-    bits: Vec<u64>,
-    scratch: Vec<u64>,
-    merge: Vec<u64>,
-    flags_active: Vec<u8>,
-    flags_disabled: Vec<u8>,
-    compose_active: Vec<u8>,
-    compose_disabled: Vec<u8>,
-    fm_active: Vec<u8>,
-    fm_disabled: Vec<u8>,
-    noise_r: Vec<u8>,
-    noise_w: usize,
-    noise_h: usize,
-    centered: [f32; 256],
-    seen: u64,
-    dumped: u32,
-    build_ms: f64,
-    build_n: u64,
-    rebuilds: u64,
-    last_build_time: f32,
-    stage_ms: (f64, f64, f64, f64, f64),
-    /// Horizontal runs (cell-space uv) that can produce a visible fragment.
-    /// The pass draws only these quads instead of the whole screen: on a
-    /// 1080p frame the mask usually covers a fraction of the viewport, and the
-    /// fragment shader is the most expensive part of the effect.
-    runs: Vec<[f32; 4]>,
-    vertices: Vec<MeshVertex>,
-    indices: Vec<u16>,
-    cover: Vec<u8>,
-    cover_vertical: Vec<u8>,
-    cover_dilated: Vec<u8>,
-    full_cover: bool,
-    /// Cached noise-displacement source index per cell (see `rebuild`).
-    disp: Vec<u32>,
-    disp_w: usize,
-    disp_h: usize,
-    disp_time: f32,
+    size: (u16, u16),
+    uploaded: Option<u64>,
+    uploaded_aux: Option<u64>,
 }
 
 thread_local! {
@@ -148,820 +76,109 @@ thread_local! {
 }
 
 fn tex(bytes: &[u8], wrap: TextureWrap) -> Texture2D {
-    let image = image::load_from_memory(bytes).expect("block effect texture").to_rgba8();
-    let texture = Texture2D::from_rgba8(image.width() as u16, image.height() as u16, image.as_raw());
+    // Unity GLES asset UVs start at the bottom-left. Match Phira-Pro's upload.
+    let source = image::load_from_memory(bytes).expect("native block texture").to_rgba8();
+    let source = image::imageops::flip_vertical(&source);
+    let texture = Texture2D::from_rgba8(source.width() as u16, source.height() as u16, source.as_raw());
     texture.set_filter(FilterMode::Nearest);
-    texture.raw_miniquad_texture_handle().set_wrap(unsafe { get_internal_gl() }.quad_context, wrap);
+    texture
+        .raw_miniquad_texture_handle()
+        .set_wrap(unsafe { get_internal_gl() }.quad_context, wrap);
     texture
 }
 
-/// `medium(v)` from the reference: round-to-nearest-even at half-float
-/// precision (10 mantissa bits), used to build the `CENTERED` lookup table.
-fn medium(v: f32) -> f32 {
-    let bits = v.to_bits();
-    let bits = bits.wrapping_add(0xfff + ((bits >> 13) & 1)) & !0x1fff;
-    f32::from_bits(bits)
-}
-
-/// `noiseIndex(v, size)` from the reference: mirrored addressing.
-fn noise_index(v: f32, size: usize) -> usize {
-    let mut v = v % 2.;
-    if v < 0. {
-        v += 2.;
-    }
-    if v > 1. {
-        v = 2. - v;
-    }
-    let i = (v * size as f32).floor() as i64;
-    i.clamp(0, size as i64 - 1) as usize
-}
-
 fn create() -> Effect {
+    let blend = BlendState::new(Equation::Add, BlendFactor::One, BlendFactor::OneMinusValue(BlendValue::SourceAlpha));
     let material = load_material(
         shader::VERTEX,
         shader::FRAGMENT,
         MaterialParams {
             pipeline_params: PipelineParams {
-                // The official active layer blends with One / OneMinusSrcAlpha.
-                // macroquad picks `color_blend` or `alpha_blend` depending on
-                // whether the drawn texture has an alpha channel; both need the
-                // same state.
-                color_blend: Some(BlendState::new(
-                    Equation::Add,
-                    BlendFactor::One,
-                    BlendFactor::OneMinusValue(BlendValue::SourceAlpha),
-                )),
-                alpha_blend: Some(BlendState::new(
-                    Equation::Add,
-                    BlendFactor::One,
-                    BlendFactor::OneMinusValue(BlendValue::SourceAlpha),
-                )),
+                color_blend: Some(blend),
+                alpha_blend: Some(blend),
                 ..Default::default()
             },
             uniforms: vec![("chart_time".to_owned(), UniformType::Float1)],
-            textures: vec![
-                "uMasks".to_owned(),
-                "uDisplaceTex".to_owned(),
-                "uSparkTex".to_owned(),
-                "uScene".to_owned(),
-            ],
+            // Macroquad reserves image slots 0/1 for Texture/_ScreenTexture.
+            // Custom slots 2..6 map to Vulkan sampler bindings 3..7.
+            textures: ["uMasks", "uDisplaceTex", "uSparkTex", "uScene", "uAuxMasks"]
+                .into_iter()
+                .map(str::to_owned)
+                .collect(),
         },
     )
-    .expect("block effect material");
-
-    let displace = tex(include_bytes!("../../assets/blockarea/displace.png"), TextureWrap::Mirror);
-    let spark = tex(include_bytes!("../../assets/blockarea/spark.png"), TextureWrap::Repeat);
-    let noise = image::load_from_memory(include_bytes!("../../assets/blockarea/noise.png"))
-        .expect("noise.png")
-        .to_rgba8();
-    let noise_w = noise.width() as usize;
-    let noise_h = noise.height() as usize;
-    let noise_r: Vec<u8> = noise.pixels().map(|p| p[0]).collect();
-
-    let mut centered = [0f32; 256];
-    for (i, slot) in centered.iter_mut().enumerate() {
-        *slot = medium(medium(i as f32 / 255.) - 0.5);
-    }
-
-    let mask = Texture2D::from_rgba8(1, 1, &[0, 0, 0, 0]);
-    let white = Texture2D::from_rgba8(1, 1, &[255, 255, 255, 255]);
-    material.set_texture("uDisplaceTex", displace);
-    material.set_texture("uSparkTex", spark);
-    material.set_texture("uMasks", mask);
-
+    .expect("native block effect material");
+    material.set_texture("uDisplaceTex", tex(include_bytes!("../../assets/blockarea/BlockNoise1.png"), TextureWrap::Mirror));
+    material.set_texture("uSparkTex", tex(include_bytes!("../../assets/blockarea/PointNoise.png"), TextureWrap::Repeat));
+    let mask = Texture2D::from_rgba8(1, 1, &[0; 4]);
+    let aux = Texture2D::from_rgba8(1, 1, &[0; 4]);
     Effect {
         material,
+        masks: mask::Masks::default(),
         mask,
-        displace,
-        spark,
-        white,
-        grid_w: 1,
-        grid_h: 1,
-        tex_w: 1,
-        tex_h: 1,
-        image: Image {
-            width: 1,
-            height: 1,
-            bytes: vec![0; 4],
-        },
-        last_upload: Vec::new(),
-        bits: Vec::new(),
-        scratch: Vec::new(),
-        merge: Vec::new(),
-        flags_active: Vec::new(),
-        flags_disabled: Vec::new(),
-        compose_active: Vec::new(),
-        compose_disabled: Vec::new(),
-        fm_active: Vec::new(),
-        fm_disabled: Vec::new(),
-        noise_r,
-        noise_w,
-        noise_h,
-        centered,
-        seen: 0,
-        dumped: 0,
-        build_ms: 0.,
-        build_n: 0,
-        rebuilds: 0,
-        last_build_time: f32::NEG_INFINITY,
-        stage_ms: (0., 0., 0., 0., 0.),
-        runs: Vec::new(),
-        vertices: Vec::new(),
-        indices: Vec::new(),
-        cover: Vec::new(),
-        cover_vertical: Vec::new(),
-        cover_dilated: Vec::new(),
-        full_cover: false,
-        disp: Vec::new(),
-        disp_w: 0,
-        disp_h: 0,
-        disp_time: f32::NEG_INFINITY,
+        aux,
+        white: Texture2D::from_rgba8(1, 1, &[255; 4]),
+        size: (0, 0),
+        uploaded: None,
+        uploaded_aux: None,
     }
 }
 
-/// Rasterise one zone into `flags` (bit 0 = normal coverage, bit 1 = subtract).
-fn rasterize(flags: &mut [u8], z: &Zone, aspect: f32, grid_w: usize, grid_h: usize) {
-    let to_cell = |p: Vector| {
-        let u = (p.x + 1.) * 0.5 * grid_w as f32;
-        let v = (p.y * aspect + 1.) * 0.5 * grid_h as f32;
-        (u, v)
-    };
-    let (s, c) = z.angle.sin_cos();
-    let corners = [(-1., -1.), (1., -1.), (1., 1.), (-1., 1.)].map(|(x, y)| {
-        let (x, y) = (x * z.half.x, y * z.half.y);
-        Vector::new(z.center.x + c * x - s * y, z.center.y + s * x + c * y)
-    });
-    let cells = corners.map(to_cell);
-    let min_y = cells.iter().map(|c| c.1).fold(f32::INFINITY, f32::min).floor().max(0.) as usize;
-    let max_y = cells
-        .iter()
-        .map(|c| c.1)
-        .fold(f32::NEG_INFINITY, f32::max)
-        .ceil()
-        .min(grid_h as f32) as usize;
-    let mask_bit: u8 = if z.invert { 2 } else { 1 };
-    for gy in min_y..max_y {
-        let y = gy as f32 + 0.5;
-        // Even-odd scanline: collect x where the polygon crosses this row.
-        let mut xs = [0f32; 4];
-        let mut n = 0;
-        for i in 0..4 {
-            let (x0, y0) = cells[i];
-            let (x1, y1) = cells[(i + 1) % 4];
-            if (y0 <= y) != (y1 <= y) {
-                xs[n] = x0 + (y - y0) / (y1 - y0) * (x1 - x0);
-                n += 1;
-            }
-        }
-        if n < 2 {
-            continue;
-        }
-        xs[..n].sort_by(f32::total_cmp);
-        for pair in xs[..n].chunks_exact(2) {
-            let x0 = pair[0].max(0.).floor() as usize;
-            let x1 = pair[1].min(grid_w as f32).ceil() as usize;
-            for gx in x0..x1 {
-                flags[gy * grid_w + gx] |= mask_bit;
-            }
-        }
-    }
-}
-
-/// `compose = |norm - (subtract inside [0.09, 0.12))|`, i.e. a plain XOR.
-/// Compare while writing so unchanged masks need no separate digest scan.
-fn compose(src: &[u8], dst: &mut [u8]) -> bool {
-    let mut changed = 0u8;
-    for (i, slot) in dst.iter_mut().enumerate() {
-        let f = src[i];
-        let value = if (f & 1 != 0) ^ (f & 2 != 0) { 255 } else { 0 };
-        changed |= *slot ^ value;
-        *slot = value;
-    }
-    changed != 0
-}
-
-fn compose_layers(active: &[u8], disabled: &[u8], out_active: &mut [u8], out_disabled: &mut [u8]) -> bool {
-    let active_changed = compose(active, out_active);
-    let disabled_changed = compose(disabled, out_disabled);
-    active_changed | disabled_changed
-}
-
-fn cache_stale(grid: (usize, usize), cached_grid: (usize, usize), time: f32, cached_time: f32, interval: f32) -> bool {
-    grid != cached_grid || time < cached_time || time - cached_time >= interval
-}
-
-#[cfg(test)]
-mod dirty_tests {
-    use super::{cache_stale, compose, compose_layers, rasterize, Vector, Zone};
-
-    #[test]
-    fn dirty_tracks_composed_pixels_instead_of_coverage_flags() {
-        let mut pixels = [255, 255, 0, 0];
-        assert!(!compose(&[1, 2, 3, 0], &mut pixels));
-        assert!(!compose(&[2, 1, 0, 3], &mut pixels));
-        assert!(compose(&[0, 2, 1, 0], &mut pixels));
-        assert_eq!(pixels, [0, 255, 255, 0]);
-        assert!(!compose(&[0, 2, 1, 0], &mut pixels));
-    }
-
-    #[test]
-    fn both_layers_are_written_even_when_the_first_changes() {
-        let mut active = [0; 4];
-        let mut disabled = [0; 4];
-        assert!(compose_layers(&[1; 4], &[2; 4], &mut active, &mut disabled));
-        assert_eq!(active, [255; 4]);
-        assert_eq!(disabled, [255; 4]);
-        assert!(!compose_layers(&[1; 4], &[2; 4], &mut active, &mut disabled));
-        assert!(compose_layers(&[1; 4], &[0; 4], &mut active, &mut disabled));
-        assert_eq!(disabled, [0; 4]);
-    }
-
-    #[test]
-    fn replacing_geometry_with_the_same_mask_stays_clean() {
-        let zone = |x, half_x| Zone {
-            center: Vector::new(x, 0.),
-            half: Vector::new(half_x, 0.5),
-            angle: 0.,
-            invert: false,
-            active: true,
-        };
-        let mut flags = [0; 64];
-        let mut pixels = [0; 64];
-        rasterize(&mut flags, &zone(0., 0.5), 1., 8, 8);
-        assert!(compose(&flags, &mut pixels));
-        flags.fill(0);
-        rasterize(&mut flags, &zone(-0.25, 0.25), 1., 8, 8);
-        rasterize(&mut flags, &zone(0.25, 0.25), 1., 8, 8);
-        assert!(!compose(&flags, &mut pixels));
-    }
-
-    #[test]
-    fn equal_area_resize_and_backwards_seek_invalidate_caches() {
-        for interval in [0.25, 0.25 - 1e-6] {
-            assert!(cache_stale((240, 135), (135, 240), 10., 10., interval));
-            assert!(cache_stale((240, 135), (240, 135), 9.99, 10., interval));
-            assert!(!cache_stale((240, 135), (240, 135), 10.01, 10., interval));
-            assert!(cache_stale((240, 135), (240, 135), 10.25, 10., interval));
-            assert!(cache_stale((240, 135), (240, 135), 0., f32::NEG_INFINITY, interval));
-        }
-    }
-}
-
-/// Nine-grid dilation in 64-bit words: three vertical ORs then a 3-bit
-/// horizontal spread (much cheaper than the per-pixel 3x3 loop).
-fn dilate(src: &[u64], merge: &mut [u64], dst: &mut [u64], w: usize, h: usize) {
-    let stride = w.div_ceil(64);
-    let tail = w % 64;
-    let last_mask = if tail == 0 { u64::MAX } else { (1u64 << tail) - 1 };
-
-    for y in 0..h {
-        let row = y * stride;
-        for wi in 0..stride {
-            let mut v = src[row + wi];
-            if y > 0 {
-                v |= src[row - stride + wi];
-            }
-            if y + 1 < h {
-                v |= src[row + stride + wi];
-            }
-            merge[row + wi] = v;
-        }
-    }
-    for y in 0..h {
-        let row = y * stride;
-        for wi in 0..stride {
-            let v = merge[row + wi];
-            let mut o = v | (v << 1) | (v >> 1);
-            if wi > 0 {
-                o |= merge[row + wi - 1] >> 63;
-            }
-            if wi + 1 < stride {
-                o |= merge[row + wi + 1] << 63;
-            }
-            dst[row + wi] = o;
-        }
-        dst[row + stride - 1] &= last_mask;
-    }
-}
-
-/// Collapse the final active dilation to mask cells, union the disabled fill,
-/// then expand coverage by one cell. The final bitset is exactly the union of
-/// the mask's nonzero r/g/b pixels; disabled fill is nearest-upscaled from its
-/// cell grid. This avoids rereading all four RGBA pixels of every cell.
-fn build_coverage(
-    active_bits: &[u64],
-    disabled: &[u8],
-    w: usize,
-    h: usize,
-    cover: &mut [u8],
-    vertical: &mut [u8],
-    covered: &mut [u8],
-) {
-    let stride = (w * 2).div_ceil(64);
-    for y in 0..h {
-        let row = y * 2 * stride;
-        for x in 0..w {
-            // Each cell covers two adjacent bits starting at an even index,
-            // so the pair never crosses a 64-bit word boundary.
-            let pair = 3u64 << ((x * 2) % 64);
-            let wi = x * 2 / 64;
-            cover[y * w + x] = (((active_bits[row + wi] | active_bits[row + stride + wi]) & pair) != 0
-                || disabled[y * w + x] != 0) as u8;
-        }
-    }
-
-    // A square 3x3 dilation is separable: vertical OR, then horizontal OR.
-    // Write each output once instead of scattering nine stores per covered
-    // cell; slices also let the compiler vectorize the two row operations.
-    for y in 0..h {
-        let above = &cover[y.saturating_sub(1) * w..][..w];
-        let center = &cover[y * w..][..w];
-        let below = &cover[(y + 1).min(h - 1) * w..][..w];
-        let row = &mut vertical[y * w..][..w];
-        for (((out, a), b), c) in row.iter_mut().zip(above).zip(center).zip(below) {
-            *out = *a | *b | *c;
-        }
-    }
-    for y in 0..h {
-        let source = &vertical[y * w..][..w];
-        let row = &mut covered[y * w..][..w];
-        if w == 1 {
-            row[0] = source[0];
-            continue;
-        }
-        row[0] = source[0] | source[1];
-        row[w - 1] = source[w - 2] | source[w - 1];
-        for (out, triple) in row[1..w - 1].iter_mut().zip(source.windows(3)) {
-            *out = triple[0] | triple[1] | triple[2];
-        }
-    }
-}
-
-#[cfg(test)]
-mod coverage_tests {
-    use super::build_coverage;
-
-    #[test]
-    fn coverage_matches_rgba_scan_and_square_dilation() {
-        // Include both sides of packed-word boundaries, single-cell edges,
-        // empty/full masks and mixed active/disabled coverage.
-        for w in [1usize, 2, 31, 32, 33, 63, 64, 65, 240, 1024] {
-            for h in [1usize, 2, 17, 135] {
-                for density in [0u32, 3, 16] {
-                    let (tw, th) = (w * 2, h * 2);
-                    let stride = tw.div_ceil(64);
-                    let mut bits = vec![0u64; stride * th];
-                    let mut pixels = vec![false; tw * th];
-                    let mut disabled = vec![0u8; w * h];
-                    let mut state = 0x12345678u32;
-                    let mut next = || {
-                        state ^= state << 13;
-                        state ^= state >> 17;
-                        state ^= state << 5;
-                        state
-                    };
-                    for y in 0..th {
-                        for x in 0..tw {
-                            if next() % 16 < density {
-                                pixels[y * tw + x] = true;
-                                bits[y * stride + x / 64] |= 1 << (x % 64);
-                            }
-                        }
-                    }
-                    for y in 0..h {
-                        for x in 0..w {
-                            if next() % 16 < density {
-                                disabled[y * w + x] = 255;
-                                for dy in 0..2 {
-                                    for dx in 0..2 {
-                                        pixels[(y * 2 + dy) * tw + x * 2 + dx] = true;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    let mut expected = vec![0u8; w * h];
-                    for y in 0..h {
-                        for x in 0..w {
-                            if (0..2).any(|dy| (0..2).any(|dx| pixels[(y * 2 + dy) * tw + x * 2 + dx])) {
-                                for ny in y.saturating_sub(1)..=(y + 1).min(h - 1) {
-                                    for nx in x.saturating_sub(1)..=(x + 1).min(w - 1) {
-                                        expected[ny * w + nx] = 1;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    let mut cover = vec![0xa5; w * h];
-                    let mut vertical = vec![0xa5; w * h];
-                    let mut actual = vec![0xa5; w * h];
-                    build_coverage(&bits, &disabled, w, h, &mut cover, &mut vertical, &mut actual);
-                    assert_eq!(actual, expected, "{w}x{h}, density {density}");
-                }
-            }
-        }
-    }
-}
-
-/// Rebuild the RGBA mask for the given zones.
-///
-/// `r` = active fill, `g` = edge ring, `b` = glow, `a` = disabled fill. The
-/// active and disabled layers are composited from different zone sets; only the
-/// active one is dilated (the disabled layer has no ring or glow).
-/// Rasterise the zones into the two cell grids and compose them.
-///
-/// Returns whether either composed grid changed. Only the rasterised result matters,
-/// so zones that move inside a cell (or fade without crossing a cell boundary)
-/// produce the same mask and do not force a noise + upload pass.
-fn rasterize_zones(effect: &mut Effect, zones: &[Zone], aspect: f32, grid_w: usize, grid_h: usize) -> bool {
-    let n = grid_w * grid_h;
-    if effect.flags_active.len() != n {
-        effect.flags_active = vec![0u8; n];
-        effect.flags_disabled = vec![0u8; n];
-        effect.compose_active = vec![0u8; n];
-        effect.compose_disabled = vec![0u8; n];
-        effect.fm_active = vec![0u8; n];
-        effect.fm_disabled = vec![0u8; n];
-    }
-    effect.flags_active.fill(0);
-    effect.flags_disabled.fill(0);
-    for z in zones {
-        let flags = if z.active {
-            &mut effect.flags_active
-        } else {
-            &mut effect.flags_disabled
-        };
-        rasterize(flags, z, aspect, grid_w, grid_h);
-    }
-    compose_layers(&effect.flags_active, &effect.flags_disabled, &mut effect.compose_active, &mut effect.compose_disabled)
-}
-
-/// Rebuild the mask image from the composed grids (noise displacement, 2x
-/// upscale, dilation, coverage runs, GPU upload).
-fn rebuild(effect: &mut Effect, grid_w: usize, grid_h: usize, time: f32, raster_ms: f64) {
-    let tex_w = grid_w * 2;
-    let tex_h = grid_h * 2;
-    let n = grid_w * grid_h;
-    let stride = tex_w.div_ceil(64);
-
-    if effect.tex_w != tex_w || effect.tex_h != tex_h {
-        effect.tex_w = tex_w;
-        effect.tex_h = tex_h;
-        effect.image = Image {
-            width: tex_w as u16,
-            height: tex_h as u16,
-            bytes: vec![0; tex_w * tex_h * 4],
-        };
-        effect.bits = vec![0u64; stride * tex_h];
-        effect.scratch = vec![0u64; stride * tex_h];
-        effect.merge = vec![0u64; stride * tex_h];
-        // The replacement texture starts empty. Equal byte counts (or equal
-        // solid-mask bytes) across a resize must not skip its first upload.
-        effect.last_upload.clear();
-        effect.mask = Texture2D::from_rgba8(tex_w as u16, tex_h as u16, &effect.image.bytes);
-        effect.material.set_texture("uMasks", effect.mask);
-    } else {
-        effect.image.bytes.fill(0);
-        effect.bits.fill(0);
-    }
-    effect.grid_w = grid_w;
-    effect.grid_h = grid_h;
-
-    let n = n; // kept for the buffer writes below
-    let _t_noise = std::time::Instant::now();
-
-    // Per-cell noise displacement (official BlockCompose pass 0). The field only
-    // drifts with chart time (0.13 cells/second), so recompute the source-index
-    // map every 0.25 s instead of on every rebuild - a rebuild happens on every
-    // frame while the zones animate, and this loop used to be the hot spot
-    // (~2 ms at 1080p). The gather below is then O(cells) with no table lookups.
-    let refresh_disp = effect.disp.len() != n
-        || cache_stale((grid_w, grid_h), (effect.disp_w, effect.disp_h), time, effect.disp_time, 0.25);
-    if refresh_disp {
-        let d = 0.70703125f32;
-        let dt = d * (time / 20. * 2.59);
-        let amp = 0.1; // "噪声强度" 1 = official
-        let nw = effect.noise_w.max(1);
-        let nh = effect.noise_h.max(1);
-        let mut wx_a = vec![0usize; grid_w];
-        let mut wx_b = vec![0usize; grid_w];
-        let mut wy_row = vec![0usize; grid_h];
-        for x in 0..grid_w {
-            let u = (x as f32 + 0.5) / grid_w as f32;
-            wx_a[x] = noise_index(dt + u * 2.13, nw);
-            wx_b[x] = noise_index(-dt + u * 2.13, nw);
-        }
-        for y in 0..grid_h {
-            wy_row[y] = noise_index(dt + ((y as f32 + 0.5) / grid_h as f32) * 1.02, nh) * nw;
-        }
-        if effect.disp.len() != n {
-            effect.disp = vec![0u32; n];
-        }
-        let noise_r = &effect.noise_r;
-        let centered = &effect.centered;
-        // Reuse the renderer's worker pool; a refresh only needs a handful of
-        // row chunks, not a fresh set of operating-system threads.
-        let threads = rayon::current_num_threads().clamp(1, 8);
-        let rows_per = grid_h.div_ceil(threads).max(1);
-        effect.disp.par_chunks_mut(rows_per * grid_w).enumerate().for_each(|(chunk_index, chunk)| {
-            let y0 = chunk_index * rows_per;
-            for (dy, row_out) in chunk.chunks_mut(grid_w).enumerate() {
-                let y = y0 + dy;
-                let row = wy_row[y];
-                for x in 0..grid_w {
-                    let a = centered[noise_r[row + wx_a[x]] as usize];
-                    let b = centered[noise_r[row + wx_b[x]] as usize];
-                    let u = (d * a + b * -d) * amp + (x as f32 + 0.5) / grid_w as f32;
-                    let v = (d * a + b * d) * amp + (y as f32 + 0.5) / grid_h as f32;
-                    let sxi = ((u * grid_w as f32).floor() as i64)
-                        .clamp(0, grid_w as i64 - 1) as usize;
-                    let syi = ((v * grid_h as f32).floor() as i64)
-                        .clamp(0, grid_h as i64 - 1) as usize;
-                    row_out[x] = (syi * grid_w + sxi) as u32;
-                }
-            }
-        });
-        effect.disp_w = grid_w;
-        effect.disp_h = grid_h;
-        effect.disp_time = time;
-    }
-
-    // Gather the composited zones through the cached displacement field. The
-    // inactive layer is a raw rectangle, so it is not displaced.
-    for y in 0..grid_h {
-        let row = y * grid_w;
-        for x in 0..grid_w {
-            let idx = row + x;
-            effect.fm_active[idx] = effect.compose_active[effect.disp[idx] as usize];
-            effect.fm_disabled[idx] = effect.compose_disabled[idx];
-        }
-    }
-
-    let noise_ms = _t_noise.elapsed().as_secs_f64() * 1000.;
-    let _t_up = std::time::Instant::now();
-    // 2x nearest upscale: r = active fill (and the bitset), a = disabled fill.
-    for gy in 0..grid_h {
-        for gx in 0..grid_w {
-            let idx = gy * grid_w + gx;
-            let active = effect.fm_active[idx];
-            let disabled = effect.fm_disabled[idx];
-            if active == 0 && disabled == 0 {
-                continue;
-            }
-            for (dx, dy) in [(0, 0), (1, 0), (0, 1), (1, 1)] {
-                let x = gx * 2 + dx;
-                let y = gy * 2 + dy;
-                let o = (y * tex_w + x) * 4;
-                if active != 0 {
-                    effect.image.bytes[o] = active;
-                    effect.bits[y * stride + (x >> 6)] |= 1u64 << (x & 63);
-                }
-                if disabled != 0 {
-                    effect.image.bytes[o + 3] = disabled;
-                }
-            }
-        }
-    }
-
-    let upscale_ms = _t_up.elapsed().as_secs_f64() * 1000.;
-    let _t_dil = std::time::Instant::now();
-    // Edge / glow: nine-grid dilation + ring extraction. `edgePassesOf()` with
-    // the official edgeStrength = 6 gives one edge ring; `w < 0.01` stops early
-    // (the official loop has the same break, so only five passes run).
-    let edge_passes = 1;
-    for pass in 0..6 {
-        let w = GLOW_W[pass];
-        if w < 0.01 {
-            break;
-        }
-        dilate(&effect.bits, &mut effect.merge, &mut effect.scratch, tex_w, tex_h);
-        for y in 0..tex_h {
-            let base = y * stride;
-            for wi in 0..stride {
-                let mut ring = effect.scratch[base + wi] & !effect.bits[base + wi];
-                while ring != 0 {
-                    let bit = ring.trailing_zeros() as usize;
-                    let x = wi * 64 + bit;
-                    if x < tex_w {
-                        let dst = (y * tex_w + x) * 4;
-                        if pass < edge_passes {
-                            effect.image.bytes[dst + 1] = 255;
-                        }
-                        effect.image.bytes[dst + 2] = (w * 255.) as u8;
-                    }
-                    ring &= ring - 1;
-                }
-            }
-        }
-        std::mem::swap(&mut effect.bits, &mut effect.scratch);
-    }
-
-    let dilate_ms = _t_dil.elapsed().as_secs_f64() * 1000.;
-
-    // Which cells can produce a visible fragment? Fill (`r`), ring (`g`), glow
-    // (`b`) and the inactive fill (`a`) all come from the mask itself, so the
-    // pass only has to cover the cells where one of them is non-zero. Dilating
-    // the coverage by one cell keeps the nearest-sampling boundary exact.
-    effect.cover.resize(grid_w * grid_h, 0);
-    effect.cover_vertical.resize(grid_w * grid_h, 0);
-    effect.cover_dilated.resize(grid_w * grid_h, 0);
-    build_coverage(
-        &effect.bits,
-        &effect.fm_disabled,
-        grid_w,
-        grid_h,
-        &mut effect.cover,
-        &mut effect.cover_vertical,
-        &mut effect.cover_dilated,
-    );
-    effect.runs.clear();
-    for gy in 0..grid_h {
-        let row = gy * grid_w;
-        let v0 = gy as f32 / grid_h as f32;
-        let v1 = (gy + 1) as f32 / grid_h as f32;
-        let mut gx = 0;
-        while gx < grid_w {
-            if effect.cover_dilated[row + gx] == 0 {
-                gx += 1;
-                continue;
-            }
-            let start = gx;
-            while gx < grid_w && effect.cover_dilated[row + gx] != 0 {
-                gx += 1;
-            }
-            effect.runs.push([
-                start as f32 / grid_w as f32,
-                v0,
-                gx as f32 / grid_w as f32,
-                v1,
-            ]);
-        }
-    }
-
-    effect.full_cover = effect.runs.len() == grid_h
-        && effect
-            .runs
-            .chunks_exact(1)
-            .all(|run| run[0][0] == 0. && run[0][2] == 1.);
-
-    let _t_up2 = std::time::Instant::now();
-    // The GPU upload is the single most expensive step on software Vulkan
-    // (2.4 ms for 0.5 MB at 1080p). Static block areas produce identical bytes,
-    // so skip the upload in that case.
-    if effect.last_upload != effect.image.bytes {
-        effect.mask.update(&effect.image);
-        effect.last_upload.clear();
-        effect.last_upload.extend_from_slice(&effect.image.bytes);
-    }
-    effect.stage_ms = (raster_ms, noise_ms, upscale_ms, dilate_ms, _t_up2.elapsed().as_secs_f64() * 1000.);
-}
-
-/// Draw the block-area effect over the already-composited chart.
-///
-/// `viewport` is the chart rectangle in screen pixels; `scene` is the chart
-/// texture the effect samples for its refraction.
-pub fn draw(
-    zones: &[Zone],
-    aspect: f32,
-    viewport: (i32, i32, i32, i32),
-    scene: Texture2D,
-    time: f32,
-    dst: (f32, f32, f32, f32),
-) {
-    if zones.is_empty() || viewport.2 <= 0 || viewport.3 <= 0 {
-        return;
-    }
-    // Debug switch: render the same chart with and without 噪域 for A/B frames.
-    if std::env::var_os("PRPR_BLOCK_OFF").is_some() {
+/// Draw over the resolved chart. The scene texture supplies native refraction.
+pub fn draw(zones: &[Zone], aspect: f32, viewport: (i32, i32, i32, i32), scene: Texture2D, time: f32, dst: (f32, f32, f32, f32)) {
+    if zones.is_empty() || viewport.2 <= 0 || viewport.3 <= 0 || std::env::var_os("PRPR_BLOCK_OFF").is_some() {
         return;
     }
     EFFECT.with(|slot| {
         let mut guard = slot.borrow_mut();
         let effect = guard.get_or_insert_with(create);
-
-        let grid_w = ((viewport.2 as f32 / BLOCK_PX).floor() as usize).max(8).min(1024);
-        let grid_h = ((viewport.3 as f32 / BLOCK_PX).floor() as usize).max(8).min(1024);
-        // Rasterising the zone rectangles is cheap (~0.03 ms at 1080p); the noise
-        // field, the 2x upscale, the dilation and the GPU upload are not. The
-        // rasterised grids only change when a zone edge crosses a cell boundary,
-        // so compare them while composing and skip the expensive part while static.
-        let t_raster = std::time::Instant::now();
-        let zones_changed = rasterize_zones(effect, zones, aspect, grid_w, grid_h);
-        let raster_ms = t_raster.elapsed().as_secs_f64() * 1000.;
-        // Even when the zones are static the noise field drifts (0.13 cells per
-        // second of chart time), so refresh it every 0.25 s; 0.03 cells of drift is
-        // invisible. Deriving this from chart time instead of wall time matters:
-        // an offline render advances chart time by 1/fps per frame, so a wall-clock
-        // throttle would rebuild on every frame of a low-fps video.
-        let stale = zones_changed
-            || cache_stale((grid_w, grid_h), (effect.grid_w, effect.grid_h), time, effect.last_build_time, 0.25 - 1e-6);
-        let t0 = std::time::Instant::now();
-        if stale {
-            effect.rebuilds += 1;
-            rebuild(effect, grid_w, grid_h, time, raster_ms);
-            effect.last_build_time = time;
-        }
-        let rebuild_ms = if stale { t0.elapsed().as_secs_f64() * 1000. } else { 0. };
-        if std::env::var_os("PRPR_BLOCK_TIME").is_some() {
-            effect.build_ms += rebuild_ms;
-            effect.build_n += 1;
-            if effect.build_n % 120 == 0 {
-                let (r, n, u, d, up) = effect.stage_ms;
-                let covered: f32 = effect
-                    .cover_dilated
-                    .iter()
-                    .map(|&c| c as f32)
-                    .sum::<f32>()
-                    / effect.cover_dilated.len().max(1) as f32;
-                log::warn!(
-                    "[block-time] rebuild avg {:.2}ms over {} frames (last: raster {r:.2} noise {n:.2} upscale {u:.2} dilate {d:.2} upload {up:.2}) runs={} covered={:.1}% rebuilds={}",
-                    effect.build_ms / effect.build_n as f64,
-                    effect.build_n,
-                    effect.runs.len(),
-                    covered * 100.,
-                    effect.rebuilds
-                );
+        effect
+            .masks
+            .render_displaced(viewport.2 as usize, viewport.3 as usize, aspect, zones, time);
+        let size = (effect.masks.width as u16, effect.masks.height as u16);
+        let resized = effect.size != size;
+        if resized {
+            let mask = Texture2D::from_rgba8(size.0, size.1, &effect.masks.rgba);
+            let aux = Texture2D::from_rgba8(size.0, size.1, &effect.masks.aux_rgba);
+            mask.set_filter(FilterMode::Linear);
+            aux.set_filter(FilterMode::Linear);
+            let old_mask = std::mem::replace(&mut effect.mask, mask);
+            let old_aux = std::mem::replace(&mut effect.aux, aux);
+            old_mask.delete();
+            old_aux.delete();
+            effect.size = size;
+        } else {
+            if effect.uploaded != Some(effect.masks.revision) {
+                effect
+                    .mask
+                    .raw_miniquad_texture_handle()
+                    .update(unsafe { get_internal_gl() }.quad_context, &effect.masks.rgba);
+            }
+            if effect.uploaded_aux != Some(effect.masks.aux_revision) {
+                effect
+                    .aux
+                    .raw_miniquad_texture_handle()
+                    .update(unsafe { get_internal_gl() }.quad_context, &effect.masks.aux_rgba);
             }
         }
-        if std::env::var_os("PRPR_BLOCK_DEBUG").is_some() {
-            let active = effect.image.bytes.chunks_exact(4).filter(|p| p[0] > 0).count();
-            let disabled = effect.image.bytes.chunks_exact(4).filter(|p| p[3] > 0).count();
-            log::warn!(
-                "[block] zones={} active={} disabled={} grid={grid_w}x{grid_h} tex={}x{}",
-                zones.len(),
-                active,
-                disabled,
-                effect.tex_w,
-                effect.tex_h
-            );
-            effect.seen += 1;
-            if effect.dumped < 3 && effect.seen % 400 == 0 {
-                effect.dumped += 1;
-                let path = format!("/tmp/ba-mask-{}-{}.raw", effect.seen, effect.dumped);
-                let mut bytes = Vec::with_capacity(8 + effect.image.bytes.len());
-                bytes.extend_from_slice(&(effect.tex_w as u32).to_le_bytes());
-                bytes.extend_from_slice(&(effect.tex_h as u32).to_le_bytes());
-                bytes.extend_from_slice(&effect.image.bytes);
-                let _ = std::fs::write(&path, bytes);
-            }
-        }
-
-        // Nothing visible (all zones outside the viewport, or fully transparent).
-        if effect.runs.is_empty() {
-            return;
-        }
-        let m = effect.material;
-        m.set_uniform("chart_time", time);
-        m.set_texture("uScene", scene);
-        gl_use_material(m);
-
-        if effect.full_cover {
-            // Fully covered: a single quad is cheaper than a mesh round-trip.
-            draw_texture_ex(
-                effect.white,
-                dst.0,
-                dst.1,
-                WHITE,
-                DrawTextureParams {
-                    dest_size: Some(vec2(dst.2, dst.3)),
-                    ..Default::default()
-                },
-            );
-            gl_use_default_material();
-            return;
-        }
-
-        let mut verts = std::mem::take(&mut effect.vertices);
-        let mut indices = std::mem::take(&mut effect.indices);
-        verts.clear();
-        indices.clear();
-        for run in &effect.runs {
-            if verts.len() > u16::MAX as usize - 4 {
-                break;
-            }
-            let base = verts.len() as u16;
-            let x0 = dst.0 + dst.2 * run[0];
-            let y0 = dst.1 + dst.3 * run[1];
-            let x1 = dst.0 + dst.2 * run[2];
-            let y1 = dst.1 + dst.3 * run[3];
-            verts.push(MeshVertex { position: vec3(x0, y0, 0.), uv: vec2(run[0], run[1]), color: WHITE });
-            verts.push(MeshVertex { position: vec3(x1, y0, 0.), uv: vec2(run[2], run[1]), color: WHITE });
-            verts.push(MeshVertex { position: vec3(x1, y1, 0.), uv: vec2(run[2], run[3]), color: WHITE });
-            verts.push(MeshVertex { position: vec3(x0, y1, 0.), uv: vec2(run[0], run[3]), color: WHITE });
-            indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
-        }
-        if indices.is_empty() {
-            effect.vertices = verts;
-            effect.indices = indices;
-            gl_use_default_material();
-            return;
-        }
-        {
-            let mesh = Mesh { vertices: verts, indices, texture: None };
-            draw_mesh(&mesh);
-            effect.vertices = mesh.vertices;
-            effect.indices = mesh.indices;
-        }
+        effect.uploaded = Some(effect.masks.revision);
+        effect.uploaded_aux = Some(effect.masks.aux_revision);
+        effect.material.set_uniform("chart_time", time);
+        effect.material.set_texture("uMasks", effect.mask);
+        effect.material.set_texture("uAuxMasks", effect.aux);
+        effect.material.set_texture("uScene", scene);
+        gl_use_material(effect.material);
+        // A single quad retains the native UV interpolation for point noise.
+        draw_texture_ex(
+            effect.white,
+            dst.0,
+            dst.1,
+            WHITE,
+            DrawTextureParams {
+                dest_size: Some(vec2(dst.2, dst.3)),
+                ..Default::default()
+            },
+        );
         gl_use_default_material();
     });
 }
@@ -988,10 +205,9 @@ void main() {
     color = color0 / 255.0;
 }"#;
 
-    // Translated from the reference's `FRAG_SRC` (decompiled official shader).
-    // Every constant mirrors `BASE_COLORS` / `BASE_FLOATS`; the active layer
-    // runs `fullActive()` and the inactive one `disabledColor()` with
-    // `_TouchPosCount == 0`.
+    // Adapted from Phira-Pro/Phira-Pro at
+    // 3572792895ed4bff00b8cfe32860a74b5be70552, block_shader_full.frag.
+    // Vulkan GLSL uses the native red material with zero touch/hover inputs.
     pub const FRAGMENT: &str = r#"#version 450 core
 layout(location = 0) in vec2 uv;
 layout(location = 1) in vec4 color;
@@ -1007,6 +223,7 @@ layout(set = 0, binding = 3) uniform sampler2D uMasks;
 layout(set = 0, binding = 4) uniform sampler2D uDisplaceTex;
 layout(set = 0, binding = 5) uniform sampler2D uSparkTex;
 layout(set = 0, binding = 6) uniform sampler2D uScene;
+layout(set = 0, binding = 7) uniform sampler2D uAuxMasks;
 
 layout(location = 0) out vec4 fragColor;
 
@@ -1035,29 +252,34 @@ const float DISABLED_SPARK_OPACITY = 3.5;
 const float DISABLED_SPARK_INTENSITY = 2.29;
 const float DISABLED_SPEED = 0.3;
 
-// `_EffectRT_TexelSize.zw * 0.5` — the mask *grid* size (the texture is 2x).
+// Compose and effect sampling use the native refined EffectRT grid.
 vec2 basePixelUV(vec2 uvv, vec2 effectSize) {
-    vec2 size = effectSize * 0.5;
+    vec2 size = effectSize;
     return (floor(uvv * size) + 0.5) / size;
 }
 
-// `snapshotSample()`: the scene is sampled on a screen/3 pixel grid.
+// BlockRender.Start samples the scene on a screen/6 pixel grid.
 vec4 snapshotSample(vec2 uvv, vec2 screenSize) {
-    vec2 size = max(floor(screenSize / 3.0), vec2(1.0));
+    vec2 size = max(floor(screenSize / 6.0), vec2(1.0));
     vec2 p = (floor(clamp(uvv, vec2(0.0), vec2(1.0)) * size) + 0.5) / size;
     return texture(uScene, p);
 }
 
-// Inactive block area: the plain rectangle, no displacement and no textures.
-// It is the base layer, so an active block can be composited on top of it.
-vec4 disabledColor(float mask) {
+// Phira-Pro DisabledBlock, composited beneath the active material.
+vec4 disabledColor(vec2 fieldUV, float mask) {
     if (mask < 0.0001) { return vec4(0.0); }
+    vec2 dir = normalize(DISPLACE_DIRECTION);
+    float dt = (chart_time / 20.0) * DISABLED_SPEED;
+    vec2 disabledUV = fieldUV * vec2(0.5, 0.2);
+    float dA = texture(uDisplaceTex, disabledUV + dir * dt).x;
+    float dB = texture(uDisplaceTex, disabledUV + vec2(-dir.y, dir.x) * dt).x;
+    float avgD = (dA + dB) * 0.5;
+    vec2 offset = dir * (dA - 0.5) + vec2(-dir.y, dir.x) * (dB - 0.5);
+    float spark = texture(uSparkTex, fieldUV * vec2(3.0, 1.2) + offset * DISABLED_SPARK_INTENSITY).x;
     vec3 col = DISABLED_FILL_COLOR * DISABLED_FILL_OPACITY;
-    // Slightly washed out: the disabled block reads as a faded version of the
-    // active one (+9% white).
-    col = mix(col, vec3(1.0), 0.09);
-    // Same opacity as the active fill layer.
-    return vec4(mask * col, mask * FILL_OPACITY);
+    col += avgD * spark * DISABLED_SPARK_TINT * DISABLED_SPARK_OPACITY;
+    // The exported native material sets result.w to one.
+    return vec4(mask * col, 1.0);
 }
 
 vec4 fullActive(vec2 fieldUV, float time, vec2 screenSize, float fill, float edge, float glow) {
@@ -1157,13 +379,19 @@ void main() {
     // areas underneath.
     vec4 result = vec4(0.0);
     if (mask.a > 0.0001) {
-        result = disabledColor(mask.a);
+        result = disabledColor(uv, mask.a);
     }
     if (activeMask > 0.0001) {
         vec4 act = fullActive(uv, chart_time, screenSize, mask.r, edge, glow);
         result = act + result * (1.0 - act.a);
     }
-    if (result.a <= 0.0001) { discard; }
+    // Native Ready is additive, using |ready Normal - ready Subtract| *
+    // composed Disabled. ActiveBlock squares that contribution before shine.
+    vec3 ready = texture(uAuxMasks, basePixelUV(uv, effectSize)).rgb;
+    float readyMask = abs(ready.r - ready.g) * ready.b;
+    float shine = (sin(chart_time * 37.9) * 0.5 + 1.0) * 0.12;
+    result.rgb += vec3(readyMask * readyMask * shine);
+    if (result.a <= 0.0001 && readyMask <= 0.0001) { discard; }
     fragColor = vec4(result.rgb, clamp(result.a, 0.0, 1.0)) * color;
 }"#;
 }
