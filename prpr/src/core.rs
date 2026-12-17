@@ -13,8 +13,8 @@ mod anim;
 pub use anim::{Anim, AnimFloat, AnimVector, Keyframe};
 
 // ---- Phigros 9th-chapter block areas ("噪域" / noise field) ----
-// Ported from the community fork Ameiro-sudo/Phi-TK; the GPU shader path of the
-// original is GL-only, so this Vulkan branch ships the flat CPU renderer.
+// Gameplay visuals adapted from Phira-Pro/Phira-Pro at
+// 3572792895ed4bff00b8cfe32860a74b5be70552, with CPU masks and Vulkan materials.
 mod block;
 pub use block::{
     block_touch_blocked, touch_inset_world, BlockArea, BlockMoveEvent, BlockPhase, BlockRotateEvent, BlockScaleEvent, BlockTransform,
