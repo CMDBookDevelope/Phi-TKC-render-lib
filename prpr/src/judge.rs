@@ -11,9 +11,12 @@ use macroquad::miniquad::{EventHandler, MouseButton};
 use once_cell::unsync::Lazy;
 use sasa::{PlaySfxParams, Sfx};
 use serde::Serialize;
-use std::{cell::RefCell, collections::HashMap, num::FpCategory};
+use std::{cell::RefCell, collections::{HashMap, HashSet}, num::FpCategory};
 use tracing::debug;
 use serde::Deserialize;
+
+#[path = "block_input.rs"]
+mod block_input;
 
 pub const FLICK_SPEED_THRESHOLD: f32 = 0.8;
 pub const LIMIT_PERFECT: f32 = 0.08;
@@ -233,6 +236,8 @@ pub struct Judge {
     pub notes: Vec<(Vec<u32>, usize)>,
     pub trackers: HashMap<u64, FlickTracker>,
     pub last_time: f32,
+    blocked_fingers: HashSet<u64>,
+    blocked_touches: Vec<(u64, Vec2)>,
 
     key_down_count: u32,
 
@@ -273,6 +278,8 @@ impl Judge {
         Self {
             notes,
             trackers: HashMap::new(),
+            blocked_fingers: HashSet::new(),
+            blocked_touches: Vec::new(),
             last_time: 0.,
 
             key_down_count: 0,
@@ -288,6 +295,7 @@ impl Judge {
     pub fn reset(&mut self) {
         self.notes.iter_mut().for_each(|it| it.1 = 0);
         self.trackers.clear();
+        self.clear_block_touches();
         self.inner.reset();
         self.judgements.borrow_mut().clear();
         // Reset the AI player: drop memory of triggered notes and build a
@@ -494,7 +502,45 @@ impl Judge {
         })
     }
 
+    pub(crate) fn clear_block_touches(&mut self) {
+        self.blocked_fingers.clear();
+        self.blocked_touches.clear();
+        self.trackers.clear();
+    }
+
+    pub(crate) fn blocked_touches(&self) -> &[(u64, Vec2)] {
+        &self.blocked_touches
+    }
+
+    pub(crate) fn observe_paused_input(&mut self) {
+        self.blocked_touches.clear();
+        self.trackers.clear();
+        let mut contacts = touches();
+        if is_mouse_button_down(MouseButton::Left) {
+            contacts.push(Touch {
+                id: button_to_id(MouseButton::Left),
+                phase: TouchPhase::Stationary,
+                position: mouse_position().into(),
+                time: f64::NEG_INFINITY,
+            });
+        }
+        self.blocked_fingers.retain(|id| contacts.iter().any(|touch| {
+            touch.id == *id && !matches!(touch.phase, TouchPhase::Ended | TouchPhase::Cancelled)
+        }));
+        TOUCHES.with(|events| {
+            for event in &events.borrow().0 {
+                if matches!(event.phase, TouchPhase::Started | TouchPhase::Ended | TouchPhase::Cancelled) {
+                    self.blocked_fingers.remove(&event.id);
+                }
+            }
+        });
+    }
+
     pub fn update(&mut self, res: &mut Resource, chart: &mut Chart, bad_notes: &mut Vec<BadNote>, skip_sfx: bool) {
+        self.update_gameplay(res, chart, bad_notes, skip_sfx, false);
+    }
+
+    pub(crate) fn update_gameplay(&mut self, res: &mut Resource, chart: &mut Chart, bad_notes: &mut Vec<BadNote>, skip_sfx: bool, block_interaction: bool) {
         // When `hand_split` is ON: the AI assigns hands, then
         // auto_play_update marks every note as Perfect.  The AI
         // hand assignment is used for the visual display but the
@@ -503,6 +549,7 @@ impl Judge {
         // When `hand_split` is OFF and `autoplay` is ON: legacy
         // flawless demo mode.
         if res.config.autoplay() {
+            self.clear_block_touches();
             self.auto_play_update(res, chart, skip_sfx);
             return;
         }
@@ -519,8 +566,23 @@ impl Judge {
         // already made instead of building a second one. It also gives the
         // judgement loop a stable order, which `HashMap` cannot: each instance
         // gets a fresh random seed, so its iteration order changed every frame.
+        let dpi = if res.camera.render_target.is_some() { 1. } else { unsafe { get_internal_gl() }.quad_context.dpi_scale() };
+        let viewport = get_viewport();
+        let height = res.camera.render_target.map_or_else(screen_height, |target| target.texture.height());
+        let transform = |touch: &mut Touch| {
+            let p = touch.position;
+            let top = height - (viewport.1 + viewport.3) as f32;
+            touch.position = vec2(
+                (p.x - viewport.0 as f32) / viewport.2 as f32 * 2. - 1.,
+                ((p.y - top) / viewport.3 as f32 * 2. - 1.) / (viewport.2 as f32 / viewport.3 as f32),
+            );
+            if res.config.flip_x() { touch.position.x *= -1.; }
+        };
         let mut touches: Vec<Touch> = {
             let mut touches = touches();
+            for touch in &mut touches {
+                touch.position /= dpi;
+            }
             let btn = MouseButton::Left;
             let id = button_to_id(btn);
             if is_mouse_button_pressed(btn) {
@@ -548,58 +610,72 @@ impl Judge {
                     time: f64::NEG_INFINITY,
                 });
             }
-            let tr = Self::touch_transform(res.config.flip_x());
             for it in &mut touches {
-                tr(it);
+                transform(it);
             }
+            touches.retain(|touch| !matches!(touch.phase, TouchPhase::Ended | TouchPhase::Cancelled));
             touches
         };
         let (events, keys_down) = TOUCHES.with(|it| {
             let guard = it.borrow();
             (guard.0.clone(), guard.2)
         });
+        self.blocked_touches.clear();
+        let has_blocks = block_interaction && !chart.block_areas.is_empty();
+        if !block_interaction {
+            self.blocked_fingers.clear();
+        }
         self.key_down_count = self.key_down_count.saturating_add_signed(TOUCHES.with(|it| it.borrow().1));
         {
-            fn to_local(Vec2 { x, y }: Vec2) -> Point {
-                Point::new(x / screen_width() * 2. - 1., y / screen_height() * 2. - 1.)
-            }
             let delta = (t / spd - self.last_time) as f64 / (events.len() + 1) as f64;
             let mut t = self.last_time as f64;
-            for Touch {
-                id,
-                phase,
-                position: p,
-                time,
-            } in events.into_iter()
-            {
+            for mut event in events {
                 t += delta;
                 let t = t as f32;
-                let p = to_local(p);
-                match phase {
+                let tracker_position = Point::new(
+                    event.position.x / screen_width() * 2. - 1.,
+                    event.position.y / screen_height() * 2. - 1.,
+                );
+                match event.phase {
                     TouchPhase::Started => {
-                        self.trackers.insert(id, FlickTracker::new(res.dpi, t, p));
-                        // Keep the position/time of an already-known touch and
-                        // only flip its phase, otherwise append a new one.
-                        match touches.iter_mut().find(|it| it.id == id) {
-                            Some(it) => it.phase = TouchPhase::Started,
-                            None => touches.push(Touch {
-                                id,
-                                phase: TouchPhase::Started,
-                                position: vec2(p.x, p.y),
-                                time,
-                            }),
-                        }
+                        self.trackers.insert(event.id, FlickTracker::new(res.dpi, t, tracker_position));
                     }
                     TouchPhase::Moved | TouchPhase::Stationary => {
-                        if let Some(tracker) = self.trackers.get_mut(&id) {
-                            tracker.push(t, p);
+                        if let Some(tracker) = self.trackers.get_mut(&event.id) {
+                            tracker.push(t, tracker_position);
                         }
                     }
                     TouchPhase::Ended | TouchPhase::Cancelled => {
-                        self.trackers.remove(&id);
+                        self.trackers.remove(&event.id);
                     }
                 }
+                // Handler's held mouse sample already uses logical pixels.
+                // Native touch and mouse button events carry physical pixels.
+                if event.id != button_to_id(MouseButton::Left) || event.phase != TouchPhase::Moved {
+                    event.position /= dpi;
+                }
+                transform(&mut event);
+                block_input::merge_event(&mut touches, &mut self.blocked_fingers, event);
             }
+        }
+        if has_blocks {
+            let needs_geometry = touches.iter().any(|touch| !self.blocked_fingers.contains(&touch.id));
+            let geometry = if needs_geometry { chart.block_touch_geometry(t as f64, res.aspect_ratio) } else { Vec::new() };
+            block_input::filter_blocked(
+                &mut touches,
+                &mut self.blocked_fingers,
+                |p| {
+                    let x = if res.config.flip_x() { -p.x } else { p.x };
+                    crate::core::touch_blocked_by_geometry(&geometry, Vector::new(x, -p.y))
+                },
+                |touch| {
+                    self.trackers.remove(&touch.id);
+                    let x = if res.config.flip_x() { -touch.position.x } else { touch.position.x };
+                    let uv = vec2((x + 1.) * 0.5, (1. - touch.position.y * res.aspect_ratio) * 0.5);
+                    self.blocked_touches.push((touch.id, uv));
+                },
+            );
+            self.blocked_touches.sort_by_key(|(id, _)| *id);
         }
         // ── AI-Player hook ──────────────────────────────────────────────
         // When `hand_split` is ON the skeletal AI plays the chart, period

@@ -8,11 +8,8 @@ use macroquad::prelude::Vec2;
 const MAX_TOUCHES: usize = 10;
 const DURATION: f32 = 0.1;
 const SPRITE_HEIGHT: f32 = 44. / 100. * 11.5 / 10.;
-// A tap can start and end in one frame. Give it a visible footprint even
-// before the native scale-in has had time to advance.
-const TAP_SCALE: f32 = 0.35;
 
-#[derive(Clone, Copy, Default)]
+#[derive(Clone, Copy, Default, PartialEq)]
 struct Slot {
     finger: Option<u64>,
     seen: bool,
@@ -34,9 +31,9 @@ impl Slot {
         self.center = center;
         self.seen = true;
         self.start_time = time;
-        self.start_scale = TAP_SCALE;
+        self.start_scale = 0.;
         self.end_scale = 1.;
-        self.scale = TAP_SCALE;
+        self.scale = 0.;
     }
 
     fn hide(&mut self, time: f32) {
@@ -56,26 +53,45 @@ mod tests {
         let mut mask = TouchMask::default();
         let center = Vec2::splat(0.5);
         mask.update_fingers(&[(7, center)], 0.);
-        assert!(mask.sample(center, 1.) > 0);
+        assert_eq!(mask.sample(center, 1.), 0);
         mask.update_fingers(&[], DURATION / 4.);
         assert!(mask.bounds(1.).is_some());
         mask.update_fingers(&[], DURATION * 2.);
         assert!(!mask.visible());
         assert_eq!(mask.sample(center, 1.), 0);
     }
+
+    #[test]
+    fn stable_contact_keeps_cached_mask_and_release_clears_it() {
+        let mut mask = TouchMask::default();
+        let mut aux = vec![0; 64 * 64 * 4];
+        let center = Vec2::splat(0.5);
+        assert!(mask.update_fingers(&[(1, center)], 0.));
+        let changed = mask.update_fingers(&[(1, center)], 0.1);
+        assert!(mask.update_aux(&mut aux, 64, 64, 1., changed, false));
+        assert!(aux.chunks_exact(4).any(|pixel| pixel[3] != 0));
+        let changed = mask.update_fingers(&[(1, center)], 0.2);
+        assert!(!changed);
+        assert!(!mask.update_aux(&mut aux, 64, 64, 1., changed, false));
+        mask.update_fingers(&[], 0.21);
+        let changed = mask.update_fingers(&[], 0.32);
+        assert!(mask.update_aux(&mut aux, 64, 64, 1., changed, false));
+        assert!(aux.chunks_exact(4).all(|pixel| pixel[3] == 0));
+    }
 }
 
-pub(super) struct TouchMask {
+pub(crate) struct TouchMask {
     slots: [Slot; MAX_TOUCHES],
     source: Vec<u8>,
     width: usize,
     height: usize,
     last_time: Option<f32>,
+    bounds: Vec<(Vec2, Vec2)>,
 }
 
 impl Default for TouchMask {
     fn default() -> Self {
-        let source = image::load_from_memory(include_bytes!("../../assets/blockarea/TouchHover.png"))
+        let source = image::load_from_memory(include_bytes!("../../../assets/blockarea/TouchHover.png"))
             .expect("native block touch hover source")
             .to_rgba8();
         Self {
@@ -84,16 +100,18 @@ impl Default for TouchMask {
             height: source.height() as usize,
             source: source.into_raw(),
             last_time: None,
+            bounds: Vec::new(),
         }
     }
 }
 
 impl TouchMask {
     /// Centers use bottom-left screen UV. Stable IDs retain scale while moving.
-    pub fn update_fingers(&mut self, touches: &[(u64, Vec2)], time: f32) {
+    pub fn update_fingers(&mut self, touches: &[(u64, Vec2)], time: f32) -> bool {
         if !time.is_finite() {
-            return;
+            return false;
         }
+        let previous = self.slots;
         if self.last_time.is_some_and(|previous| time < previous) {
             self.slots.fill(Slot::default());
         }
@@ -118,12 +136,17 @@ impl TouchMask {
                 slot.hide(time);
             }
         }
+        self.slots
+            .iter()
+            .zip(previous)
+            .any(|(current, old)| current.center != old.center || current.scale != old.scale || current.finger != old.finger)
     }
 
     pub fn visible(&self) -> bool {
         self.slots.iter().any(|slot| slot.finger.is_some() || slot.scale > 0.)
     }
 
+    #[cfg(test)]
     pub fn bounds(&self, aspect: f32) -> Option<(Vec2, Vec2)> {
         let mut min = Vec2::splat(f32::INFINITY);
         let mut max = Vec2::splat(f32::NEG_INFINITY);
@@ -137,6 +160,50 @@ impl TouchMask {
             max = max.max(slot.center + half);
         }
         min.x.is_finite().then(|| (min.max(Vec2::ZERO), max.min(Vec2::ONE)))
+    }
+
+    fn individual_bounds(&self, aspect: f32) -> Vec<(Vec2, Vec2)> {
+        self.slots
+            .iter()
+            .filter_map(|slot| {
+                if slot.scale <= 0. {
+                    return None;
+                }
+                let radius = SPRITE_HEIGHT * slot.scale * 0.5;
+                let half = Vec2::new(radius / aspect, radius);
+                Some(((slot.center - half).max(Vec2::ZERO), (slot.center + half).min(Vec2::ONE)))
+            })
+            .collect()
+    }
+
+    pub fn update_aux(&mut self, aux: &mut [u8], width: usize, height: usize, aspect: f32, changed: bool, geometry_changed: bool) -> bool {
+        if !changed && !geometry_changed {
+            return false;
+        }
+        let next = self.individual_bounds(aspect);
+        if self.bounds.is_empty() && next.is_empty() {
+            return false;
+        }
+        let (grid_width, grid_height) = (width / 2, height / 2);
+        for &(min, max) in self.bounds.iter().chain(next.iter()) {
+            let x0 = (min.x * grid_width as f32).floor().max(0.) as usize;
+            let y0 = (min.y * grid_height as f32).floor().max(0.) as usize;
+            let x1 = (max.x * grid_width as f32).ceil().min(grid_width as f32) as usize;
+            let y1 = (max.y * grid_height as f32).ceil().min(grid_height as f32) as usize;
+            for y in y0..y1 {
+                for x in x0..x1 {
+                    let uv = Vec2::new((x as f32 + 0.5) / grid_width as f32, (y as f32 + 0.5) / grid_height as f32);
+                    let value = self.sample(uv, aspect);
+                    for dy in 0..2 {
+                        for dx in 0..2 {
+                            aux[((y * 2 + dy) * width + x * 2 + dx) * 4 + 3] = value;
+                        }
+                    }
+                }
+            }
+        }
+        self.bounds = next;
+        true
     }
 
     /// Native R8 sprite blending, sampled on the touch camera's 1/8 grid.

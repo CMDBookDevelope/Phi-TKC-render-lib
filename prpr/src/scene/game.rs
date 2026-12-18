@@ -26,6 +26,8 @@ use anyhow::{bail, Context, Result};
 use concat_string::concat_string;
 use lyon::path::Path;
 use macroquad::{prelude::*, window::InternalGlContext};
+
+pub(crate) mod block_touch;
 use sasa::{Music, MusicParams};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -1590,6 +1592,7 @@ impl Scene for GameScene {
     }
 
     fn pause(&mut self, tm: &mut TimeManager) -> Result<()> {
+        self.judge.observe_paused_input();
         if !tm.paused() {
             self.pause_rewind = None;
             self.music.pause()?;
@@ -1797,9 +1800,14 @@ impl Scene for GameScene {
         self.res.time = time;
         if !tm.paused() && self.pause_rewind.is_none() && self.mode != GameMode::View {
             self.gl.quad_gl.viewport(self.res.camera.viewport);
+            let block_interaction = Self::interactive(&self.res, &self.state) && !self.is_fast_forwarding;
             self.judge
-                .update(&mut self.res, &mut self.chart, &mut self.bad_notes, self.is_fast_forwarding);
+                .update_gameplay(&mut self.res, &mut self.chart, &mut self.bad_notes, self.is_fast_forwarding, block_interaction);
             self.gl.quad_gl.viewport(None);
+        } else if self.res.config.interactive && !self.res.config.autoplay() {
+            self.judge.observe_paused_input();
+        } else {
+            self.judge.clear_block_touches();
         }
         self.actual_score = self.judge.score();
         self.process_judgements(tm);
@@ -1945,31 +1953,9 @@ impl Scene for GameScene {
         // 噪域 pass instead of into the chart target.
         let has_block_effect = self.res.config.ui_block_area && self.chart.has_block_areas();
         let ui_above_block = has_block_effect && self.res.config.block_area_ui;
-        let mut block_touches = Vec::new();
-        if has_block_effect && Self::interactive(&self.res, &self.state) && !tm.paused() && self.pause_rewind.is_none() {
-            let dpi = if target.is_some() { 1. } else { self.gl.quad_context.dpi_scale() };
-            // Macroquad keeps stationary mobile contacts between input events.
-            // Touch positions are physical pixels, mouse_position is DPI-scaled.
-            block_touches.extend(
-                touches()
-                    .into_iter()
-                    .filter(|touch| touch.phase != TouchPhase::Cancelled)
-                    .map(|touch| (touch.id, touch.position / dpi)),
-            );
-            if block_touches.is_empty() && (is_mouse_button_down(MouseButton::Left) || is_mouse_button_pressed(MouseButton::Left)) {
-                block_touches.push((u64::MAX, mouse_position().into()));
-            }
-            // Keep Ended contacts for this frame so a complete mobile tap
-            // arriving between two renders still starts its Show/Hide cycle.
-            let vp = ui.viewport;
-            let height = target.map_or_else(screen_height, |target| target.texture.height());
-            let top = height - (vp.1 + vp.3) as f32;
-            for (_, point) in &mut block_touches {
-                *point = vec2((point.x - vp.0 as f32) / vp.2 as f32, 1. - (point.y - top) / vp.3 as f32);
-            }
-            block_touches.retain(|(_, point)| point.is_finite() && point.x >= 0. && point.x <= 1. && point.y >= 0. && point.y <= 1.);
-            block_touches.sort_by_key(|(id, _)| *id);
-        }
+        let interactive_blocks = has_block_effect && Self::interactive(&self.res, &self.state)
+            && !self.res.config.autoplay() && !tm.paused() && self.pause_rewind.is_none() && !self.is_fast_forwarding;
+        let block_touches = if interactive_blocks { Some(self.judge.blocked_touches()) } else { None };
         let res = &mut self.res;
         let asp = ui.viewport.2 as f32 / ui.viewport.3 as f32;
 
@@ -2229,8 +2215,9 @@ impl Scene for GameScene {
                     scene_texture,
                     tm.now() as f32,
                     (-1., -ui.top, 2., ui.top * 2.),
-                    &block_touches,
+                    block_touches,
                     self.res.config.block_area_simple,
+                    false,
                 );
                 block_target.map_hdr_linear_bt2020(&block_settings);
                 let procedural_texture = block_target.output().texture;
@@ -2265,7 +2252,9 @@ impl Scene for GameScene {
                     });
                     draw_texture_ex(block_target.output().texture, -1., -ui.top, WHITE, params);
                 }
-                crate::core::draw_block_touch_overlay((-1., -ui.top, 2., ui.top * 2.));
+                if interactive_blocks {
+                    crate::core::draw_block_touch_overlay((-1., -ui.top, 2., ui.top * 2.));
+                }
             } else {
                 hdr_scene_texture = Some(scene_texture);
             }
@@ -2313,13 +2302,16 @@ impl Scene for GameScene {
                         texture,
                         tm.now() as f32,
                         (-1., -ui.top, 2., ui.top * 2.),
-                        &block_touches,
+                        block_touches,
                         self.res.config.block_area_simple,
+                        interactive_blocks && !self.chart.has_visible_rpe_block_effect(self.res.time as f64),
                     );
                     self.chart
                         .draw_rpe_block_effect(texture, self.res.time as f64, self.res.aspect_ratio, (-1., -ui.top, 2., ui.top * 2.));
                     // Compose the live glow after RPEN's full-screen effects.
-                    crate::core::draw_block_touch_overlay((-1., -ui.top, 2., ui.top * 2.));
+                    if interactive_blocks && self.chart.has_visible_rpe_block_effect(self.res.time as f64) {
+                        crate::core::draw_block_touch_overlay((-1., -ui.top, 2., ui.top * 2.));
+                    }
                 }
             }
             if has_block_effect && !self.res.config.hdr_output {

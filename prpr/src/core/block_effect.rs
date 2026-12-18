@@ -15,8 +15,7 @@ use std::cell::RefCell;
 
 #[path = "block_effect_mask.rs"]
 mod mask;
-#[path = "block_touch.rs"]
-mod touch;
+use crate::scene::game::block_touch::TouchMask;
 
 /// One standard BA rectangle resolved using the existing chart model.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -71,7 +70,8 @@ struct Effect {
     size: (u16, u16),
     uploaded: Option<u64>,
     uploaded_aux: Option<u64>,
-    touch: touch::TouchMask,
+    touch: Option<TouchMask>,
+    touch_noise: Option<Texture2D>,
     had_hover: bool,
 }
 
@@ -118,9 +118,10 @@ fn create() -> Effect {
         },
     )
     .expect("native block effect material");
-    material.set_texture("uDisplaceTex", tex(include_bytes!("../../assets/blockarea/BlockNoise1.png"), TextureWrap::Mirror));
+    let displacement = tex(include_bytes!("../../assets/blockarea/BlockNoise1.png"), TextureWrap::Mirror);
+    material.set_texture("uDisplaceTex", displacement);
+    material.set_texture("uNoiseTex", displacement);
     material.set_texture("uSparkTex", tex(include_bytes!("../../assets/blockarea/PointNoise.png"), TextureWrap::Repeat));
-    material.set_texture("uNoiseTex", tex(include_bytes!("../../assets/blockarea/FD_Noise_00000.png"), TextureWrap::Mirror));
     let mask = Texture2D::from_rgba8(1, 1, &[0; 4]);
     let aux = Texture2D::from_rgba8(1, 1, &[0; 4]);
     Effect {
@@ -132,14 +133,15 @@ fn create() -> Effect {
         size: (0, 0),
         uploaded: None,
         uploaded_aux: None,
-        touch: touch::TouchMask::default(),
+        touch: None,
+        touch_noise: None,
         had_hover: false,
     }
 }
 
 /// Draw over the resolved chart. The scene texture supplies native refraction.
 pub fn draw(zones: &[Zone], aspect: f32, viewport: (i32, i32, i32, i32), scene: Texture2D, time: f32, dst: (f32, f32, f32, f32)) {
-    draw_with_touches(zones, aspect, viewport, scene, time, dst, &[], false);
+    draw_with_touches(zones, aspect, viewport, scene, time, dst, None, false, false);
 }
 
 /// Live contacts use viewport-local bottom-left screen UV, before chart flips.
@@ -152,56 +154,58 @@ pub fn draw_with_touches(
     scene: Texture2D,
     time: f32,
     dst: (f32, f32, f32, f32),
-    touches: &[(u64, Vec2)],
+    touches: Option<&[(u64, Vec2)]>,
     simple: bool,
+    touch_in_base: bool,
 ) {
     if viewport.2 <= 0 || viewport.3 <= 0 || std::env::var_os("PRPR_BLOCK_OFF").is_some() {
         return;
     }
     EFFECT.with(|slot| {
         let mut guard = slot.borrow_mut();
-        if zones.is_empty() && touches.is_empty() && !guard.as_ref().is_some_and(|effect| effect.had_hover) {
+        if zones.is_empty() && touches.is_none_or(|touches| touches.is_empty())
+            && !guard.as_ref().is_some_and(|effect| effect.had_hover || (touches.is_none() && effect.touch.is_some())) {
             return;
         }
         let effect = guard.get_or_insert_with(create);
+        if touches.is_none() && effect.touch.take().is_some() {
+            if effect.had_hover {
+                for pixel in effect.masks.aux_rgba.chunks_exact_mut(4) {
+                    pixel[3] = 0;
+                }
+                effect.masks.aux_revision = effect.masks.aux_revision.wrapping_add(1);
+            }
+            effect.had_hover = false;
+            effect.material.set_texture("uNoiseTex", effect.white);
+            if let Some(noise) = effect.touch_noise.take() {
+                noise.delete();
+            }
+        }
+        let previous_aux_revision = effect.masks.aux_revision;
         effect
             .masks
             .render_displaced(viewport.2 as usize, viewport.3 as usize, aspect, zones, time);
         // Animation uses real time so a release also fades while chart time is
         // paused. It remains independent of note particles and judgement.
-        effect.touch.update_fingers(touches, get_time() as f32);
-        let hover = effect.touch.visible();
-        if hover || effect.had_hover {
-            // Clear on the final fade frame as well, even if the geometry and
-            // Ready masks were cached, to avoid leaving a stale red footprint.
-            for pixel in effect.masks.aux_rgba.chunks_exact_mut(4) {
-                pixel[3] = 0;
-            }
-            let width = effect.masks.width / 2;
-            let height = effect.masks.height / 2;
-            let screen_aspect = viewport.2 as f32 / viewport.3 as f32;
-            if let Some((min, max)) = effect.touch.bounds(screen_aspect) {
-                let x0 = (min.x * width as f32).floor().max(0.) as usize;
-                let y0 = (min.y * height as f32).floor().max(0.) as usize;
-                let x1 = (max.x * width as f32).ceil().min(width as f32) as usize;
-                let y1 = (max.y * height as f32).ceil().min(height as f32) as usize;
-                for y in y0..y1 {
-                    for x in x0..x1 {
-                        let value = effect
-                            .touch
-                            .sample(vec2((x as f32 + 0.5) / width as f32, (y as f32 + 0.5) / height as f32), screen_aspect);
-                        for dy in 0..2 {
-                            for dx in 0..2 {
-                                let i = ((y * 2 + dy) * effect.masks.width + x * 2 + dx) * 4 + 3;
-                                effect.masks.aux_rgba[i] = value;
-                            }
-                        }
-                    }
-                }
-            }
+        let contacts = touches.unwrap_or(&[]);
+        if !contacts.is_empty() && effect.touch.is_none() {
+            let noise = tex(include_bytes!("../../assets/blockarea/FD_Noise_00000.png"), TextureWrap::Mirror);
+            effect.material.set_texture("uNoiseTex", noise);
+            effect.touch_noise = Some(noise);
+            effect.touch = Some(TouchMask::default());
+        }
+        let changed = if let (Some(contacts), Some(touch)) = (touches, &mut effect.touch) {
+            touch.update_fingers(contacts, get_time() as f32)
+        } else { false };
+        let hover = touches.is_some() && effect.touch.as_ref().is_some_and(TouchMask::visible);
+        let geometry_changed = previous_aux_revision != effect.masks.aux_revision;
+        if touches.is_some() && effect.touch.as_mut().is_some_and(|touch| {
+            touch.update_aux(&mut effect.masks.aux_rgba, effect.masks.width, effect.masks.height,
+                viewport.2 as f32 / viewport.3 as f32, changed, geometry_changed)
+        }) {
             effect.masks.aux_revision = effect.masks.aux_revision.wrapping_add(1);
         }
-        effect.had_hover = hover;
+        if touches.is_some() { effect.had_hover = hover; }
         let size = (effect.masks.width as u16, effect.masks.height as u16);
         let resized = effect.size != size;
         if resized {
@@ -231,13 +235,13 @@ pub fn draw_with_touches(
         effect.uploaded = Some(effect.masks.revision);
         effect.uploaded_aux = Some(effect.masks.aux_revision);
         effect.material.set_uniform("chart_time", time);
-        effect.material.set_uniform("touch_only", 0_f32);
+        effect.material.set_uniform("touch_only", if touch_in_base { 2_f32 } else { 0_f32 });
         let screen_aspect = viewport.2 as f32 / viewport.3 as f32;
         let shine = (0.63 + 0.37 * ((time * 43.).sin() * 0.5 + 0.5)) * 2.;
         effect
             .material
-            .set_uniform("touch_settings", vec4(touches.len().min(10) as f32, u8::from(simple) as f32, screen_aspect, shine));
-        for (i, (_, position)) in touches.iter().take(10).enumerate() {
+            .set_uniform("touch_settings", vec4(contacts.len().min(10) as f32, u8::from(simple) as f32, screen_aspect, shine));
+        for (i, (_, position)) in contacts.iter().take(10).enumerate() {
             effect
                 .material
                 .set_uniform(&format!("touch_positions[{i}]"), vec4(position.x * screen_aspect, position.y, 0., 0.));
@@ -550,7 +554,7 @@ vec4 fullActive(vec2 fieldUV, float time, vec2 screenSize, float fill, float edg
 void main() {
     vec2 effectSize = vec2(textureSize(uMasks, 0));
     vec2 screenSize = vec2(textureSize(uScene, 0));
-    if (touch_only > 0.5) {
+    if (touch_only > 0.5 && touch_only < 1.5) {
         float hover = hoverSample(uv);
         if (hover <= 0.0001) { discard; }
         // Native hover contributes RGB with zero alpha over the resolved scene.
@@ -581,7 +585,9 @@ void main() {
     float readyMask = abs(ready.r - ready.g) * ready.b;
     float shine = (sin(chart_time * 37.9) * 0.5 + 1.0) * 0.12;
     result.rgb += vec3(readyMask * readyMask * shine);
-    if (result.a <= 0.0001 && readyMask <= 0.0001) { discard; }
+    float hover = touch_only > 1.5 ? hoverSample(uv) : 0.0;
+    if (hover > 0.0001) { result.rgb += touchColor(uv, screenSize, hover); }
+    if (result.a <= 0.0001 && readyMask <= 0.0001 && hover <= 0.0001) { discard; }
     fragColor = vec4(result.rgb, clamp(result.a, 0.0, 1.0)) * color;
 }"#;
 }

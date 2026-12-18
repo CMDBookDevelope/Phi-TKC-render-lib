@@ -405,6 +405,13 @@ impl Chart {
         !self.block_areas.is_empty()
     }
 
+    pub(crate) fn block_touch_geometry(&self, time: f64, aspect: f32) -> Vec<super::block::BlockTouchGeometry> {
+        let mut cache = self.block_frame.borrow_mut();
+        cache.timeline.at(&self.block_areas, time).iter()
+            .filter_map(|&id| super::block::BlockTouchGeometry::new(&self.block_areas[id], time, aspect))
+            .collect()
+    }
+
     fn block_zones(&self, res: &Resource) -> std::cell::Ref<'_, [Zone]> {
         // The block module works in seconds (f64); this fork's `Resource::time`
         // is an f32, so widen once here.

@@ -315,11 +315,119 @@ fn inset_local(size: f32, inset_world: f32) -> f32 {
     }
 }
 
+#[cfg(test)]
+mod block_input_tests {
+    use super::*;
+
+    fn area(is_subtract: bool) -> BlockArea {
+        BlockArea {
+            animation: None,
+            top_right: Vector::new(0.9, 0.8),
+            bottom_left: Vector::new(0.2, 0.1),
+            appear_time: 0., disappear_time: 10., enable_time: 0.5, disable_time: 9.,
+            is_subtract, rotate_events: vec![], move_events: vec![], scale_events: vec![],
+        }
+    }
+
+    fn assert_equivalent(areas: &[BlockArea], time: f64, aspect: f32) {
+        let geometry: Vec<_> = areas.iter().filter_map(|area| BlockTouchGeometry::new(area, time, aspect)).collect();
+        for y in -16..=16 {
+            for x in -24..=24 {
+                let point = Vector::new(x as f32 / 19. + 0.0013, y as f32 / 23. + 0.0031);
+                assert_eq!(touch_blocked_by_geometry(&geometry, point), block_touch_blocked(areas, point, time, aspect),
+                    "time={time}, aspect={aspect}, point={point:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn prepared_geometry_matches_original_hit_test() {
+        for areas in [vec![area(false)], vec![area(true)], vec![area(false), area(true)], vec![area(false), area(true), area(true)]] {
+            for time in [-1., 0., 0.49, 0.5, 1., 8.99, 9., 10.] {
+                assert_equivalent(&areas, time, 16. / 9.);
+            }
+        }
+    }
+
+    #[test]
+    fn animated_and_negative_scale_geometry_matches_original_hit_test() {
+        for scale in [Vector::new(-1.2, 0.7), Vector::new(-0.8, -1.1), Vector::new(0., 1.)] {
+            let mut area = area(false);
+            area.scale_events.push(BlockScaleEvent {
+                anchor: Vector::new(0.45, 0.55), time: 0., ease_x: 0, ease_y: 0, scale,
+            });
+            area.rotate_events.push(BlockRotateEvent {
+                anchor: Vector::new(0.3, 0.6), time: 0., ease: 0, rotation: 37.,
+            });
+            area.move_events.extend([
+                BlockMoveEvent { end: Vector::new(0.25, 0.35), time: 0., ease_x: 0, ease_y: 0 },
+                BlockMoveEvent { end: Vector::new(0.7, 0.6), time: 4., ease_x: 0, ease_y: 0 },
+            ]);
+            for aspect in [4. / 3., 16. / 9., 20. / 9.] {
+                for time in [0.5, 1., 2.5, 8.] {
+                    assert_equivalent(std::slice::from_ref(&area), time, aspect);
+                }
+            }
+        }
+    }
+}
+
 /// Even-odd rule equivalent to the official `JudgeControl.TryGetBlockingBlock`:
 /// a point is blocked iff `anyNormal XOR (subtractCount odd)` holds for both the
 /// full rect and the inset rect.
 pub fn block_touch_blocked(areas: &[BlockArea], p: Vector, t: f64, aspect: f32) -> bool {
     block_touch_blocked_iter(areas.iter(), p, t, aspect)
+}
+
+/// A frame-local touch shape. Its transform is evaluated once for all fingers.
+pub(crate) struct BlockTouchGeometry {
+    center: Vector,
+    half: Vector,
+    inset_half: Vector,
+    rotation: Rotation2<f32>,
+    subtract: bool,
+}
+
+impl BlockTouchGeometry {
+    pub(crate) fn new(area: &BlockArea, time: f64, aspect: f32) -> Option<Self> {
+        if !area.is_active(time) || area.phase(time) == BlockPhase::Hidden {
+            return None;
+        }
+        let tr = area.transform(time, aspect);
+        if tr.size.x == 0. || tr.size.y == 0. {
+            return None;
+        }
+        let sign = if area.is_subtract { 1. } else { -1. };
+        let inset = touch_inset_world(aspect);
+        let size = tr.size.map(|value| value.abs());
+        Some(Self {
+            center: tr.center,
+            half: size * 0.5,
+            inset_half: Vector::new(
+                size.x * (0.5 + sign * inset_local(size.x, inset)),
+                size.y * (0.5 + sign * inset_local(size.y, inset)),
+            ),
+            rotation: Rotation2::new(-tr.rotation.to_radians()),
+            subtract: area.is_subtract,
+        })
+    }
+}
+
+pub(crate) fn touch_blocked_by_geometry(areas: &[BlockTouchGeometry], point: Vector) -> bool {
+    let (mut normal, mut subtract, mut inset_normal, mut inset_subtract) = (false, false, false, false);
+    for area in areas {
+        let local = area.rotation * (point - area.center);
+        let inside = local.x.abs() <= area.half.x && local.y.abs() <= area.half.y;
+        let inside_inset = local.x.abs() <= area.inset_half.x && local.y.abs() <= area.inset_half.y;
+        if area.subtract {
+            subtract ^= inside;
+            inset_subtract ^= inside_inset;
+        } else {
+            normal |= inside;
+            inset_normal |= inside_inset;
+        }
+    }
+    (normal ^ subtract) && (inset_normal ^ inset_subtract)
 }
 
 pub(super) fn block_touch_blocked_iter<'a>(areas: impl Iterator<Item = &'a BlockArea>, p: Vector, t: f64, aspect: f32) -> bool {
