@@ -1953,9 +1953,6 @@ impl Scene for GameScene {
         // 噪域 pass instead of into the chart target.
         let has_block_effect = self.res.config.ui_block_area && self.chart.has_block_areas();
         let ui_above_block = has_block_effect && self.res.config.block_area_ui;
-        let interactive_blocks = has_block_effect && Self::interactive(&self.res, &self.state)
-            && !self.res.config.autoplay() && !tm.paused() && self.pause_rewind.is_none() && !self.is_fast_forwarding;
-        let block_touches = if interactive_blocks { Some(self.judge.blocked_touches()) } else { None };
         let res = &mut self.res;
         let asp = ui.viewport.2 as f32 / ui.viewport.3 as f32;
 
@@ -2166,6 +2163,9 @@ impl Scene for GameScene {
             //pop_camera_state();
         }
 
+        let interactive_blocks = has_block_effect && Self::interactive(&self.res, &self.state)
+            && !self.res.config.autoplay() && !tm.paused() && self.pause_rewind.is_none() && !self.is_fast_forwarding;
+        let block_touches = if interactive_blocks { Some(self.judge.blocked_touches()) } else { None };
         let mut hdr_scene_texture = None;
         if self.res.config.hdr_output {
             let chart_target = self.res.chart_target.as_mut().expect("HDR chart target");
