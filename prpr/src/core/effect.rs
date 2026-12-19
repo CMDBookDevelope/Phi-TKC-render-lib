@@ -222,8 +222,12 @@ impl Effect {
         }
     }
 
+    pub(crate) fn is_active(&self, res: &Resource) -> bool {
+        self.time_range.contains(&self.t) && res.alpha != 0.0
+    }
+
     pub fn render(&self, res: &mut Resource) {
-        if !self.time_range.contains(&self.t) || res.alpha == 0.0 {
+        if !self.is_active(res) {
             return;
         }
 
