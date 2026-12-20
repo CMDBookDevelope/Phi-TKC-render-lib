@@ -2330,9 +2330,12 @@ impl Scene for GameScene {
                 // negative y zoom.
                 let chart_ratio = self.current_chart_ratio;
                 if self.res.config.particle {
+                    // Particle passes fall back to the window size when the
+                    // viewport is None. Match the notes' projection and use
+                    // target-local coordinates for offscreen composition.
                     set_camera(&Camera2D {
-                        zoom: vec2(chart_ratio, -asp),
-                        viewport,
+                        zoom: vec2_asp,
+                        viewport: if post_blocks { chart_target_vp } else { Some(vp) },
                         render_target: destination,
                         ..Default::default()
                     });
