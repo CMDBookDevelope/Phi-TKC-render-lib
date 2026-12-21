@@ -63,10 +63,13 @@ impl Zone {
 
 struct Effect {
     material: Material,
+    hdr_composite: Option<Material>,
     masks: mask::Masks,
     mask: Texture2D,
     aux: Texture2D,
     white: Texture2D,
+    displacement: Texture2D,
+    spark: Texture2D,
     size: (u16, u16),
     uploaded: Option<u64>,
     uploaded_aux: Option<u64>,
@@ -99,6 +102,7 @@ fn create() -> Effect {
     uniforms.extend((0..10).map(|i| (format!("touch_positions[{i}]"), UniformType::Float4)));
     uniforms.push(("chart_time".to_owned(), UniformType::Float1));
     uniforms.push(("touch_only".to_owned(), UniformType::Float1));
+    uniforms.push(("touch_time".to_owned(), UniformType::Float1));
     let material = load_material(
         shader::VERTEX,
         shader::FRAGMENT,
@@ -121,15 +125,19 @@ fn create() -> Effect {
     let displacement = tex(include_bytes!("../../assets/blockarea/BlockNoise1.png"), TextureWrap::Mirror);
     material.set_texture("uDisplaceTex", displacement);
     material.set_texture("uNoiseTex", displacement);
-    material.set_texture("uSparkTex", tex(include_bytes!("../../assets/blockarea/PointNoise.png"), TextureWrap::Repeat));
+    let spark = tex(include_bytes!("../../assets/blockarea/PointNoise.png"), TextureWrap::Repeat);
+    material.set_texture("uSparkTex", spark);
     let mask = Texture2D::from_rgba8(1, 1, &[0; 4]);
     let aux = Texture2D::from_rgba8(1, 1, &[0; 4]);
     Effect {
         material,
+        hdr_composite: None,
         masks: mask::Masks::default(),
         mask,
         aux,
         white: Texture2D::from_rgba8(1, 1, &[255; 4]),
+        displacement,
+        spark,
         size: (0, 0),
         uploaded: None,
         uploaded_aux: None,
@@ -194,8 +202,9 @@ pub fn draw_with_touches(
             effect.touch_noise = Some(noise);
             effect.touch = Some(TouchMask::default());
         }
+        let live_time = get_time() as f32;
         let changed = if let (Some(contacts), Some(touch)) = (touches, &mut effect.touch) {
-            touch.update_fingers(contacts, get_time() as f32)
+            touch.update_fingers(contacts, live_time)
         } else { false };
         let hover = touches.is_some() && effect.touch.as_ref().is_some_and(TouchMask::visible);
         let geometry_changed = previous_aux_revision != effect.masks.aux_revision;
@@ -236,8 +245,13 @@ pub fn draw_with_touches(
         effect.uploaded_aux = Some(effect.masks.aux_revision);
         effect.material.set_uniform("chart_time", time);
         effect.material.set_uniform("touch_only", if touch_in_base { 2_f32 } else { 0_f32 });
+        // Drive live hover displacement, cellular SDF evolution and touch pulse
+        // with real time (matching Phira-Pro's `shader_time()`), so touches
+        // animate smoothly even while chart time pauses or slows down.
+        let touch_clock = if touches.is_some() { live_time } else { time };
+        effect.material.set_uniform("touch_time", touch_clock);
         let screen_aspect = viewport.2 as f32 / viewport.3 as f32;
-        let shine = (0.63 + 0.37 * ((time * 43.).sin() * 0.5 + 0.5)) * 2.;
+        let shine = (0.63 + 0.37 * ((touch_clock * 43.).sin() * 0.5 + 0.5)) * 2.;
         effect
             .material
             .set_uniform("touch_settings", vec4(contacts.len().min(10) as f32, u8::from(simple) as f32, screen_aspect, shine));
@@ -249,6 +263,9 @@ pub fn draw_with_touches(
         effect.material.set_texture("uMasks", effect.mask);
         effect.material.set_texture("uAuxMasks", effect.aux);
         effect.material.set_texture("uScene", scene);
+        if let Some(noise) = effect.touch_noise {
+            effect.material.set_texture("uNoiseTex", noise);
+        }
         gl_use_material(effect.material);
         // A single quad retains the native UV interpolation for point noise.
         draw_texture_ex(
@@ -292,7 +309,99 @@ pub fn draw_touch_overlay(dst: (f32, f32, f32, f32)) {
     });
 }
 
+/// Composite an HDR-mapped block layer whose active coverage stores straight
+/// RGB with `alpha > 0` while disabled/Ready additive regions store RGB with
+/// `alpha == 0`.
+pub fn draw_hdr_composite(texture: Texture2D, dst: (f32, f32, f32, f32)) {
+    EFFECT.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        let effect = guard.get_or_insert_with(create);
+        let material = *effect.hdr_composite.get_or_insert_with(|| {
+            let blend = BlendState::new(Equation::Add, BlendFactor::One, BlendFactor::OneMinusValue(BlendValue::SourceAlpha));
+            load_material(
+                shader::HDR_COMPOSITE_VERTEX,
+                shader::HDR_COMPOSITE_FRAGMENT,
+                MaterialParams {
+                    pipeline_params: PipelineParams {
+                        color_blend: Some(blend),
+                        alpha_blend: Some(blend),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+            )
+            .expect("HDR block composite material")
+        });
+        gl_use_material(material);
+        draw_texture_ex(
+            texture,
+            dst.0,
+            dst.1,
+            WHITE,
+            DrawTextureParams {
+                dest_size: Some(vec2(dst.2, dst.3)),
+                ..Default::default()
+            },
+        );
+        unsafe { get_internal_gl() }.flush();
+        gl_use_default_material();
+    });
+}
+
+/// Release cached GPU handles while the current graphics context is still alive.
+pub(crate) fn clear() {
+    EFFECT.with(|slot| {
+        if let Some(mut effect) = slot.borrow_mut().take() {
+            effect.material.delete();
+            if let Some(mut hdr) = effect.hdr_composite.take() {
+                hdr.delete();
+            }
+            effect.mask.delete();
+            effect.aux.delete();
+            effect.white.delete();
+            effect.displacement.delete();
+            effect.spark.delete();
+            if let Some(noise) = effect.touch_noise.take() {
+                noise.delete();
+            }
+        }
+    });
+}
+
 mod shader {
+    pub const HDR_COMPOSITE_VERTEX: &str = r#"#version 450 core
+layout(location = 0) in vec3 position;
+layout(location = 1) in vec2 texcoord;
+layout(location = 2) in uvec4 color0;
+
+layout(set = 0, binding = 0) uniform Uniforms {
+    mat4 Projection;
+    mat4 Model;
+    vec4 _Time;
+};
+
+layout(location = 0) out vec2 uv;
+layout(location = 1) out vec4 color;
+
+void main() {
+    gl_Position = Projection * Model * vec4(position, 1.0);
+    uv = texcoord;
+    color = vec4(color0) / 255.0;
+}"#;
+
+    pub const HDR_COMPOSITE_FRAGMENT: &str = r#"#version 450 core
+layout(location = 0) in vec2 uv;
+layout(location = 1) in vec4 color;
+
+layout(set = 0, binding = 1) uniform sampler2D Texture;
+layout(location = 0) out vec4 fragColor;
+
+void main() {
+    vec4 src = texture(Texture, uv);
+    vec3 outRgb = src.a > 0.0 ? src.rgb * src.a : src.rgb;
+    fragColor = vec4(outRgb, src.a) * color;
+}"#;
+
     pub const VERTEX: &str = r#"#version 450 core
 layout(location = 0) in vec3 position;
 layout(location = 1) in vec2 texcoord;
@@ -306,6 +415,7 @@ layout(set = 0, binding = 0) uniform Uniforms {
     vec4 touch_positions[10];
     float chart_time;
     float touch_only;
+    float touch_time;
 };
 
 layout(location = 0) out vec2 uv;
@@ -332,6 +442,7 @@ layout(set = 0, binding = 0) uniform Uniforms {
     vec4 touch_positions[10];
     float chart_time;
     float touch_only;
+    float touch_time;
 };
 
 layout(set = 0, binding = 3) uniform sampler2D uMasks;
@@ -397,7 +508,8 @@ float touchShine(vec2 screenUV) {
         float blend = max(0.47 - abs(distance - nextDistance), 0.0) / 0.47;
         distance = min(distance, nextDistance) - blend * blend * 0.47 * 0.25;
     }
-    return pow(1.0 - smoothstep(0.0, 0.5, distance), 0.41) * touch_settings.w;
+    float falloff = 1.0 - smoothstep(0.0, 0.5, distance);
+    return falloff > 0.0 ? pow(falloff, 0.41) * touch_settings.w : 0.0;
 }
 
 // Hash and interpolated moving cells follow the native hover SDF constants.
@@ -411,16 +523,12 @@ vec2 touchDirection(float step) {
     return vec2(touchHash(vec2(step, 3.7)), touchHash(vec2(step, 9.1))) * 2.0 - 1.0;
 }
 
-vec2 touchCell(vec2 cell) {
-    return vec2(touchHash(cell), touchHash(cell.yx + 17.1700001));
-}
-
 vec3 touchColor(vec2 screenUV, vec2 screenSize, float hover) {
     if (touch_settings.y > 0.5) {
         return vec3(1.0, 0.0, 0.0) * smoothstep(0.0, 1.0, hover);
     }
     vec2 direction = normalize(vec2(1.0));
-    float dt = chart_time / 20.0 * 2.9;
+    float dt = touch_time / 20.0 * 2.9;
     vec2 displaceUV = screenUV * vec2(0.55, 0.3);
     vec2 a = displaceUV + direction * dt;
     vec2 b = displaceUV + vec2(-direction.y, direction.x) * dt;
@@ -431,7 +539,7 @@ vec3 touchColor(vec2 screenUV, vec2 screenSize, float hover) {
     vec2 offset = direction * displaceA + vec2(-direction.y, direction.x) * displaceB;
     float displacedHover = hoverSample(screenUV + offset * 0.08);
 
-    float evolution = chart_time * 60.0;
+    float evolution = touch_time * 60.0;
     float evolutionBlend = smoothstep(0.0, 1.0, fract(evolution));
     vec2 noiseDirection = mix(touchDirection(floor(evolution)), touchDirection(floor(evolution) + 1.0), evolutionBlend);
     vec2 noiseUV = screenUV * vec2(1.5, 1.46) + noiseDirection * 0.03;
@@ -439,9 +547,12 @@ vec3 touchColor(vec2 screenUV, vec2 screenSize, float hover) {
     float noiseMask = smoothstep(0.48 - 1.0, 0.48 + 1.0, displacedHover);
     float cellPixels = screenSize.y * 0.11;
     vec2 grid = (screenUV + noise * 2.0 * cellPixels / screenSize) * screenSize / cellPixels;
-    float movement = chart_time * 9.3;
+    float movement = touch_time * 9.3;
     vec2 cell = floor(grid) + floor(movement);
-    vec2 point = mix(touchCell(cell), touchCell(cell + 1.0), smoothstep(0.0, 1.0, fract(movement)));
+    // Match Phira-Pro block_shader_full.frag cell point hashing verbatim.
+    vec2 p0 = vec2(touchHash(cell), touchHash(cell.yx + 17.1700001));
+    vec2 p1 = vec2(touchHash(cell.yx + 1.0), touchHash(cell + 18.1700001));
+    vec2 point = mix(p0, p1, smoothstep(0.0, 1.0, fract(movement)));
     float sdf = smoothstep(0.34, 0.34 + 0.63, length(fract(grid) - point));
     vec3 noiseColor = clamp(sdf * vec3(1.0, 0.0, 0.0) + sdf, 0.0, 1.0);
     vec3 base = noiseMask * noiseColor;
@@ -464,8 +575,11 @@ vec4 disabledColor(vec2 fieldUV, float mask) {
     float spark = texture(uSparkTex, fieldUV * vec2(3.0, 1.2) + offset * DISABLED_SPARK_INTENSITY).x;
     vec3 col = DISABLED_FILL_COLOR * DISABLED_FILL_OPACITY;
     col += avgD * spark * DISABLED_SPARK_TINT * DISABLED_SPARK_OPACITY;
-    // The exported native material sets result.w to one.
-    return vec4(mask * col, 1.0);
+    // Phira-Pro renders DisabledBlock with additive One/One blending. In this
+    // single-pass One/OneMinusSrcAlpha pipeline, zero alpha reproduces exact
+    // additive blending without occluding judge lines and notes underneath,
+    // while active blocks still composite cleanly over disabled regions.
+    return vec4(mask * col, 0.0);
 }
 
 vec4 fullActive(vec2 fieldUV, float time, vec2 screenSize, float fill, float edge, float glow) {
@@ -587,7 +701,20 @@ void main() {
     result.rgb += vec3(readyMask * readyMask * shine);
     float hover = touch_only > 1.5 ? hoverSample(uv) : 0.0;
     if (hover > 0.0001) { result.rgb += touchColor(uv, screenSize, hover); }
-    if (result.a <= 0.0001 && readyMask <= 0.0001 && hover <= 0.0001) { discard; }
+    if (mask.a <= 0.0001 && result.a <= 0.0001 && readyMask <= 0.0001 && hover <= 0.0001) { discard; }
     fragColor = vec4(result.rgb, clamp(result.a, 0.0, 1.0)) * color;
 }"#;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::shader;
+
+    #[test]
+    fn disabled_layer_uses_zero_alpha_additive_and_full_touch_fx_tracks_live_time() {
+        assert!(shader::FRAGMENT.contains("return vec4(mask * col, 0.0);"));
+        assert!(shader::FRAGMENT.contains("if (mask.a <= 0.0001 && result.a <= 0.0001"));
+        assert!(shader::FRAGMENT.contains("float dt = touch_time / 20.0 * 2.9;"));
+        assert!(shader::FRAGMENT.contains("falloff > 0.0 ? pow(falloff, 0.41)"));
+    }
 }

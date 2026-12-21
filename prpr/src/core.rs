@@ -22,8 +22,10 @@ pub use block::{
 pub(crate) use block::touch_blocked_by_geometry;
 mod block_effect;
 pub use block_effect::{
-    draw as draw_block_effect, draw_touch_overlay as draw_block_touch_overlay, draw_with_touches as draw_block_effect_with_touches, Zone,
+    draw as draw_block_effect, draw_hdr_composite as draw_block_hdr_composite, draw_touch_overlay as draw_block_touch_overlay,
+    draw_with_touches as draw_block_effect_with_touches, Zone,
 };
+pub(crate) use block_effect::clear as clear_block_effect;
 mod block_timeline;
 pub(crate) mod block_animation;
 pub(crate) mod block_skin;

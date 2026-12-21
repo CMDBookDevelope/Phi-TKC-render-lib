@@ -83,7 +83,9 @@ void main() {
     fragColor = vec4(0.0);
     return;
   }
-  vec3 straight = src.a > 0.0 ? src.rgb / src.a : vec3(0.0);
+  // Preserve pure additive pixels (alpha == 0 with non-zero RGB, such as
+  // disabled block areas or Ready shine) alongside premultiplied coverage.
+  vec3 straight = src.a > 0.0 ? src.rgb / src.a : src.rgb;
   vec3 rgb = inputLinear == 1 ? straight : vec3(eotf(straight.r), eotf(straight.g), eotf(straight.b));
   rgb = vec3(mapChannel(rgb.r), mapChannel(rgb.g), mapChannel(rgb.b));
   if (inputLinear == 0) rgb = mat3(0.6274,0.0691,0.0164, 0.3293,0.9195,0.0880, 0.0433,0.0114,0.8956) * rgb;

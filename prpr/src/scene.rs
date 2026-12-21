@@ -47,6 +47,7 @@ pub fn clear_thread_resources() {
         *board.borrow_mut() = (BillBoard::new(), TimeManager::default());
     });
     crate::ext::clear_black_texture();
+    crate::core::clear_block_effect();
 }
 
 #[inline]

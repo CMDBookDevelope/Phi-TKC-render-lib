@@ -353,9 +353,8 @@ pub struct Config {
     pub combo_anim: bool,
     pub emitting: bool,
     pub score_aim: bool,
-    /// Accepted for compatibility with configs written by other forks (which
-    /// used it to pick between a GPU shader and a flat fallback). This branch
-    /// has a single 噪域 renderer, so the value is ignored.
+    /// Use a lightweight red touch glow instead of the full Phira-Pro hover
+    /// displacement + cellular SDF noise material. Off by default.
     pub block_area_simple: bool,
     /// Draw the HUD above 噪域 (`blockAreaList`) instead of letting the effect
     /// cover it. Off by default: the reference renderer keeps the HUD under the
@@ -453,7 +452,7 @@ impl Default for Config {
             combo_anim: false,
             emitting: false,
             score_aim: false,
-            block_area_simple: true,
+            block_area_simple: false,
             block_area_ui: false,
             rhythm_analysis: false,
             rhythm_auto_bpm: true,
@@ -506,8 +505,10 @@ mod tests {
     #[test]
     fn block_area_defaults_on_for_legacy_configs() {
         assert!(Config::default().ui_block_area);
+        assert!(!Config::default().block_area_simple);
         let legacy: Config = serde_json::from_str(r#"{"uiLine":false,"disableEffect":true}"#).unwrap();
         assert!(legacy.ui_block_area);
+        assert!(!legacy.block_area_simple);
         assert!(!legacy.ui_line);
         assert!(legacy.disable_effect);
     }

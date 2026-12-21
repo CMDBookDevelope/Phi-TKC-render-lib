@@ -2231,7 +2231,7 @@ impl Scene for GameScene {
                 clear_background(BLANK);
                 let params = DrawTextureParams { dest_size: Some(vec2(2., ui.top * 2.)), ..Default::default() };
                 draw_texture_ex(scene_texture, -1., -ui.top, WHITE, params.clone());
-                draw_texture_ex(procedural_texture, -1., -ui.top, WHITE, params.clone());
+                crate::core::draw_block_hdr_composite(procedural_texture, (-1., -ui.top, 2., ui.top * 2.));
 
                 let time = self.res.time as f64;
                 if self.chart.has_visible_rpe_block_effect(time) {
