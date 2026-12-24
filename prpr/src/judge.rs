@@ -24,8 +24,9 @@ pub const LIMIT_GOOD: f32 = 0.16;
 pub const LIMIT_BAD: f32 = 0.22;
 pub const UP_TOLERANCE: f32 = 0.05;
 pub const DIST_FACTOR: f32 = 0.2;
+pub(crate) const X_DIFF_MAX: f32 = 0.21 / (16. / 9.) * 2.;
 
-const EARLY_OFFSET: f32 = 0.07;
+pub(crate) const EARLY_OFFSET: f32 = 0.07;
 
 pub fn play_sfx(sfx: &mut Sfx, config: &Config) {
     if config.volume_sfx <= 1e-2 {
@@ -553,7 +554,6 @@ impl Judge {
             self.auto_play_update(res, chart, skip_sfx);
             return;
         }
-        const X_DIFF_MAX: f32 = 0.21 / (16. / 9.) * 2.;
         let spd = res.config.speed;
 
         #[cfg(not(target_os = "windows"))]

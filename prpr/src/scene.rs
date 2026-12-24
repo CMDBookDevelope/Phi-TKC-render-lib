@@ -48,6 +48,7 @@ pub fn clear_thread_resources() {
     });
     crate::ext::clear_black_texture();
     crate::core::clear_block_effect();
+    crate::core::clear_judgment_zone();
 }
 
 #[inline]

@@ -381,11 +381,11 @@ pub fn block_touch_blocked(areas: &[BlockArea], p: Vector, t: f64, aspect: f32) 
 
 /// A frame-local touch shape. Its transform is evaluated once for all fingers.
 pub(crate) struct BlockTouchGeometry {
-    center: Vector,
-    half: Vector,
-    inset_half: Vector,
-    rotation: Rotation2<f32>,
-    subtract: bool,
+    pub(crate) center: Vector,
+    pub(crate) half: Vector,
+    pub(crate) inset_half: Vector,
+    pub(crate) rotation: Rotation2<f32>,
+    pub(crate) subtract: bool,
 }
 
 impl BlockTouchGeometry {

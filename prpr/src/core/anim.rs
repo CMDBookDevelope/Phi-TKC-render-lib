@@ -183,6 +183,29 @@ impl<T: Tweenable + Default> Anim<T> {
 pub type AnimFloat = Anim<f32>;
 
 impl AnimFloat {
+    /// Sample this animation at an arbitrary time without mutating cursor state.
+    pub(crate) fn sample_at(&self, time: f32) -> f32 {
+        let current = if self.keyframes.is_empty() {
+            None
+        } else {
+            let idx = self.keyframes.partition_point(|kf| kf.time <= time).saturating_sub(1);
+            Some(if idx + 1 >= self.keyframes.len() {
+                self.keyframes[idx].value
+            } else {
+                let kf1 = &self.keyframes[idx];
+                let kf2 = &self.keyframes[idx + 1];
+                let span = kf2.time - kf1.time;
+                let t = if span.abs() <= f32::EPSILON { 1.0 } else { (time - kf1.time) / span };
+                f32::tween(&kf1.value, &kf2.value, kf1.tween.y(t))
+            })
+        };
+        match (current, &self.next) {
+            (Some(v), Some(next)) => v + next.sample_at(time),
+            (Some(v), None) => v,
+            (None, _) => 0.0,
+        }
+    }
+
     /// Return the value when this animation and every chained layer are constant. Exact comparison is intentional: this is a render fast path,
     /// not an approximation of animated data.
     pub(crate) fn constant_value(&self) -> Option<f32> {

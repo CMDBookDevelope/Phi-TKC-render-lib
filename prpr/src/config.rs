@@ -372,6 +372,20 @@ pub struct Config {
     pub rhythm_speed: f32,
     /// Exact #RRGGBB accents, or automatic colors from the chart illustration.
     pub rhythm_colors: Option<[String; 3]>,
+    /// Render live judgment zones matching real judgement geometry and input priority.
+    pub judgment_zone_display: bool,
+    /// Minimum and maximum opacity percentages (`0..=100`) across the `±220ms` window.
+    pub judgment_zone_opacity_min: f32,
+    pub judgment_zone_opacity_max: f32,
+    pub judgment_zone_early_bad: bool,
+    pub judgment_zone_early_good: bool,
+    pub judgment_zone_perfect: bool,
+    pub judgment_zone_late_good: bool,
+    pub judgment_zone_late_bad: bool,
+    pub judgment_zone_tap: bool,
+    pub judgment_zone_hold: bool,
+    pub judgment_zone_drag: bool,
+    pub judgment_zone_flick: bool,
 
     // for compatibility
     pub autoplay: Option<bool>,
@@ -462,6 +476,18 @@ impl Default for Config {
             rhythm_flick: false,
             rhythm_speed: 1.,
             rhythm_colors: None,
+            judgment_zone_display: false,
+            judgment_zone_opacity_min: 0.,
+            judgment_zone_opacity_max: 100.,
+            judgment_zone_early_bad: true,
+            judgment_zone_early_good: true,
+            judgment_zone_perfect: true,
+            judgment_zone_late_good: true,
+            judgment_zone_late_bad: true,
+            judgment_zone_tap: true,
+            judgment_zone_hold: true,
+            judgment_zone_drag: true,
+            judgment_zone_flick: true,
 
             ui_score: true,
             ui_combo: true,
@@ -541,5 +567,37 @@ mod tests {
             let restored: Config = serde_json::from_value(json).unwrap();
             assert_eq!(restored.ui_block_area, enabled);
         }
+    }
+
+    #[test]
+    fn judgment_zone_defaults_and_round_trip() {
+        let legacy: Config = serde_json::from_str("{}").unwrap();
+        assert!(!legacy.judgment_zone_display);
+        assert_eq!(legacy.judgment_zone_opacity_min, 0.0);
+        assert_eq!(legacy.judgment_zone_opacity_max, 100.0);
+        assert!(legacy.judgment_zone_early_bad);
+        assert!(legacy.judgment_zone_early_good);
+        assert!(legacy.judgment_zone_perfect);
+        assert!(legacy.judgment_zone_late_good);
+        assert!(legacy.judgment_zone_late_bad);
+        assert!(legacy.judgment_zone_tap);
+        assert!(legacy.judgment_zone_hold);
+        assert!(legacy.judgment_zone_drag);
+        assert!(legacy.judgment_zone_flick);
+
+        let custom: Config = serde_json::from_value(serde_json::json!({
+            "judgmentZoneDisplay": true,
+            "judgmentZoneOpacityMin": 20.0,
+            "judgmentZoneOpacityMax": 85.0,
+            "judgmentZoneEarlyBad": false,
+            "judgmentZoneDrag": false
+        })).unwrap();
+        assert!(custom.judgment_zone_display);
+        assert_eq!(custom.judgment_zone_opacity_min, 20.0);
+        assert_eq!(custom.judgment_zone_opacity_max, 85.0);
+        assert!(!custom.judgment_zone_early_bad);
+        assert!(custom.judgment_zone_perfect);
+        assert!(!custom.judgment_zone_drag);
+        assert!(custom.judgment_zone_tap);
     }
 }

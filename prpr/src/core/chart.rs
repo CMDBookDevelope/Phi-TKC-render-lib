@@ -353,6 +353,7 @@ impl Chart {
                 gl.quad_gl.render_pass(Some(target.input().render_pass));
                 clear_background(BLANK);
             }
+            super::judgment_zone::draw(self, res);
             for &id in &self.order {
                 self.lines[id].render_prepared(ui, res, &self.lines, &buffers[id], &mut gpu[id], id);
             }
