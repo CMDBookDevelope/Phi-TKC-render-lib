@@ -70,6 +70,7 @@ pub struct HdrSettings {
     pub rhythm: RhythmHdrSettings,
     pub hand_indicator: HandIndicatorHdrSettings,
     pub hit_effect: HdrLayerSettings,
+    pub judgment_zone: HdrLayerSettings,
     pub ui: HashMap<String, HdrLayerSettings>,
 }
 
@@ -128,7 +129,8 @@ impl Default for HdrSettings {
             background: default_layer.clone(),
             rhythm: RhythmHdrSettings::default(),
             hand_indicator: HandIndicatorHdrSettings::default(),
-            hit_effect: default_layer,
+            hit_effect: default_layer.clone(),
+            judgment_zone: default_layer,
             ui,
         }
     }
@@ -221,6 +223,7 @@ mod hdr_tests {
         assert_eq!(legacy.hdr_settings.rhythm.note.mode, "sdr");
         assert_eq!(legacy.hdr_settings.hand_indicator.left.mode, "sdr");
         assert_eq!(legacy.hdr_settings.hit_effect.mode, "sdr");
+        assert_eq!(legacy.hdr_settings.judgment_zone.mode, "sdr");
         assert_eq!(legacy.hand_left_color, "#3380FF");
         assert_eq!(legacy.hand_right_color, "#FF99B3");
         assert_eq!(legacy.hand_left_opacity, 1.0);
@@ -237,6 +240,7 @@ mod hdr_tests {
         assert_eq!(partial.hdr_settings.hand_indicator.left.mode, "sdr");
         assert_eq!(partial.hdr_settings.hand_indicator.right.mode, "custom");
         assert_eq!(partial.hdr_settings.hit_effect.mode, "sdr");
+        assert_eq!(partial.hdr_settings.judgment_zone.mode, "sdr");
     }
 
     #[test]
@@ -374,6 +378,11 @@ pub struct Config {
     pub rhythm_colors: Option<[String; 3]>,
     /// Render live judgment zones matching real judgement geometry and input priority.
     pub judgment_zone_display: bool,
+    /// Sweep moving/rotating Drag strips across their remaining valid window into a
+    /// single continuous union area.
+    pub judgment_zone_sweep_union: bool,
+    /// Use Phigros Challenge Mode strict timing windows (Perfect ±40ms, Good ±75ms, Bad ±140ms).
+    pub challenge_judge: bool,
     /// Minimum and maximum opacity percentages (`0..=100`) across the `±220ms` window.
     pub judgment_zone_opacity_min: f32,
     pub judgment_zone_opacity_max: f32,
@@ -477,6 +486,8 @@ impl Default for Config {
             rhythm_speed: 1.,
             rhythm_colors: None,
             judgment_zone_display: false,
+            judgment_zone_sweep_union: true,
+            challenge_judge: false,
             judgment_zone_opacity_min: 0.,
             judgment_zone_opacity_max: 100.,
             judgment_zone_early_bad: true,
@@ -573,6 +584,8 @@ mod tests {
     fn judgment_zone_defaults_and_round_trip() {
         let legacy: Config = serde_json::from_str("{}").unwrap();
         assert!(!legacy.judgment_zone_display);
+        assert!(legacy.judgment_zone_sweep_union);
+        assert!(!legacy.challenge_judge);
         assert_eq!(legacy.judgment_zone_opacity_min, 0.0);
         assert_eq!(legacy.judgment_zone_opacity_max, 100.0);
         assert!(legacy.judgment_zone_early_bad);
@@ -587,12 +600,16 @@ mod tests {
 
         let custom: Config = serde_json::from_value(serde_json::json!({
             "judgmentZoneDisplay": true,
+            "judgmentZoneSweepUnion": false,
+            "challengeJudge": true,
             "judgmentZoneOpacityMin": 20.0,
             "judgmentZoneOpacityMax": 85.0,
             "judgmentZoneEarlyBad": false,
             "judgmentZoneDrag": false
         })).unwrap();
         assert!(custom.judgment_zone_display);
+        assert!(!custom.judgment_zone_sweep_union);
+        assert!(custom.challenge_judge);
         assert_eq!(custom.judgment_zone_opacity_min, 20.0);
         assert_eq!(custom.judgment_zone_opacity_max, 85.0);
         assert!(!custom.judgment_zone_early_bad);

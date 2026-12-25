@@ -348,12 +348,22 @@ impl Chart {
         res.apply_model_of(&Matrix::identity().append_nonuniform_scaling(&Vector::new(if res.config.flip_x() { -1. } else { 1. }, -1.)), |res| {
             let mut gl = unsafe { get_internal_gl() };
             let old_pass = gl.quad_gl.get_active_render_pass();
+            if let Some(target) = &res.hdr_judgment_zone_target {
+                gl.flush();
+                gl.quad_gl.render_pass(Some(target.input().render_pass));
+                clear_background(BLANK);
+                super::judgment_zone::draw(self, res);
+                gl.flush();
+                gl.quad_gl.render_pass(old_pass);
+            }
             if let Some(target) = &res.hdr_line_target {
                 gl.flush();
                 gl.quad_gl.render_pass(Some(target.input().render_pass));
                 clear_background(BLANK);
             }
-            super::judgment_zone::draw(self, res);
+            if res.hdr_judgment_zone_target.is_none() {
+                super::judgment_zone::draw(self, res);
+            }
             for &id in &self.order {
                 self.lines[id].render_prepared(ui, res, &self.lines, &buffers[id], &mut gpu[id], id);
             }

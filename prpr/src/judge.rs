@@ -19,14 +19,112 @@ use serde::Deserialize;
 mod block_input;
 
 pub const FLICK_SPEED_THRESHOLD: f32 = 0.8;
+/// Reference Phigros judgement specification: Terrysquid《关于Phigros判定》
+/// (https://www.bilibili.com/opus/1226031520301449218).
 pub const LIMIT_PERFECT: f32 = 0.08;
-pub const LIMIT_GOOD: f32 = 0.16;
+pub const LIMIT_GOOD: f32 = 0.18;
 pub const LIMIT_BAD: f32 = 0.22;
+pub const LIMIT_DRAG: f32 = 0.10;
+pub const LIMIT_FLICK_RATIO: f32 = 1.75;
+pub const CHALLENGE_LIMIT_PERFECT: f32 = 0.04;
+pub const CHALLENGE_LIMIT_GOOD: f32 = 0.09;
+pub const CHALLENGE_LIMIT_BAD: f32 = 0.14;
+pub const CLICK_HALF_WIDTH_WU: f32 = 1.9;
+pub const WIDE_HALF_WIDTH_WU: f32 = 2.1;
+pub const TIE_TIME_WINDOW: f32 = 0.01;
+pub const MANHATTAN_Y_WEIGHT: f32 = 1.0 / 2.2;
+pub const BAD_REDUCE_START_WU: f32 = 0.9;
+pub const BAD_REDUCE_RATE: f32 = 0.04;
 pub const UP_TOLERANCE: f32 = 0.05;
 pub const DIST_FACTOR: f32 = 0.2;
 pub(crate) const X_DIFF_MAX: f32 = 0.21 / (16. / 9.) * 2.;
 
 pub(crate) const EARLY_OFFSET: f32 = 0.07;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct JudgeLimits {
+    pub perfect: f32,
+    pub good: f32,
+    pub bad: f32,
+    pub drag: f32,
+    pub flick: f32,
+    /// Chart-space length of 1 Phigros world unit (`screen_height / 10 = 0.2 / aspect_ratio`).
+    pub world_unit: f32,
+    /// Half-width of Tap/Hold click vertical zone (`1.9 world units`) in chart coordinates.
+    pub click_half_x: f32,
+    /// Half-width of Drag/Flick vertical zone (`2.1 world units`) in chart coordinates.
+    pub wide_half_x: f32,
+    /// Average frame duration (seconds) over the last up to 10 frames.
+    pub frame_dt: f32,
+    pub challenge: bool,
+}
+
+impl JudgeLimits {
+    pub fn new(challenge: bool, inv_aspect_ratio: f32, avg_frame_dt: f32) -> Self {
+        let frame_dt = if avg_frame_dt.is_finite() && avg_frame_dt > 0.0 {
+            avg_frame_dt
+        } else {
+            1.0 / 60.0
+        };
+        let (perfect, good, bad) = if challenge {
+            let comp = 0.5 * frame_dt;
+            (
+                CHALLENGE_LIMIT_PERFECT + comp,
+                CHALLENGE_LIMIT_GOOD + comp,
+                CHALLENGE_LIMIT_BAD + comp,
+            )
+        } else {
+            (LIMIT_PERFECT, LIMIT_GOOD, LIMIT_BAD)
+        };
+        let world_unit = 0.2 * inv_aspect_ratio.max(1e-4);
+        Self {
+            perfect,
+            good,
+            bad,
+            drag: LIMIT_DRAG,
+            flick: LIMIT_FLICK_RATIO * perfect,
+            world_unit,
+            click_half_x: CLICK_HALF_WIDTH_WU * world_unit,
+            wide_half_x: WIDE_HALF_WIDTH_WU * world_unit,
+            frame_dt,
+            challenge,
+        }
+    }
+
+    #[inline]
+    pub fn from_config(config: &Config) -> Self {
+        Self::new(config.challenge_judge, 9.0 / 16.0, 1.0 / 60.0)
+    }
+
+    #[inline]
+    pub fn from_resource(res: &Resource) -> Self {
+        Self::new(res.config.challenge_judge, res.inv_aspect_ratio, res.avg_frame_dt())
+    }
+
+    /// Effective Bad window for Tap/Hold click matching after off-center x
+    /// reduction: `B - 0.04 * max(dx_wu - 0.9, 0)`.
+    /// - In Normal mode (`B = 0.22, G = 0.18`), at the `±1.9 wu` edge this
+    ///   reduces `B` to `0.18 = G` (zero Bad margin).
+    /// - In Challenge mode (`B = 0.14 + 0.5t̄, G = 0.09 + 0.5t̄`), at `±1.9 wu`
+    ///   this reduces `B` to `0.10 + 0.5t̄ > G` (Bad margin never shrinks to 0).
+    #[inline]
+    pub fn effective_bad(&self, dx_chart: f32) -> f32 {
+        let dx_wu = dx_chart / self.world_unit.max(1e-6);
+        (self.bad - BAD_REDUCE_RATE * (dx_wu - BAD_REDUCE_START_WU).max(0.0)).max(self.good)
+    }
+
+    /// Weighted Manhattan distance `(|dx| + |dy| / 2.2)` in world units.
+    #[inline]
+    pub fn weighted_manhattan(&self, dx_chart: f32, dy_chart: f32) -> f32 {
+        (dx_chart.abs() + dy_chart.abs() * MANHATTAN_Y_WEIGHT) / self.world_unit.max(1e-6)
+    }
+
+    /// Hold lift-protection grace duration (3 frames: `S = 2` layers + current frame).
+    #[inline]
+    pub fn hold_lift_grace(&self) -> f32 {
+        self.frame_dt * 3.0
+    }
+}
 
 pub fn play_sfx(sfx: &mut Sfx, config: &Config) {
     if config.volume_sfx <= 1e-2 {
@@ -239,6 +337,10 @@ pub struct Judge {
     pub last_time: f32,
     blocked_fingers: HashSet<u64>,
     blocked_touches: Vec<(u64, Vec2)>,
+    /// Drag notes that have already consumed one TouchDown (yellow-note protection).
+    /// Separate from `JudgeStatus::PreJudge` (`isJudgedForDrag`) so each Drag can
+    /// trigger yellow-note protection at most once without blocking Drag scoring.
+    click_consumed_drags: HashSet<(usize, u32)>,
 
     key_down_count: u32,
 
@@ -281,6 +383,7 @@ impl Judge {
             trackers: HashMap::new(),
             blocked_fingers: HashSet::new(),
             blocked_touches: Vec::new(),
+            click_consumed_drags: HashSet::new(),
             last_time: 0.,
 
             key_down_count: 0,
@@ -297,6 +400,7 @@ impl Judge {
         self.notes.iter_mut().for_each(|it| it.1 = 0);
         self.trackers.clear();
         self.clear_block_touches();
+        self.click_consumed_drags.clear();
         self.inner.reset();
         self.judgements.borrow_mut().clear();
         // Reset the AI player: drop memory of triggered notes and build a
@@ -330,8 +434,9 @@ impl Judge {
         self.ai_hand_system.step(dt_frame);
 
         const ANTICIPATION: f32 = 0.05; // up to 50 ms "early" tap
-        let window_lo = t - LIMIT_BAD;
-        let window_hi = t + LIMIT_BAD + ANTICIPATION;
+        let limits = JudgeLimits::from_resource(res);
+        let window_lo = t - limits.bad;
+        let window_hi = t + limits.bad + ANTICIPATION;
 
         let mut active_holds = 0u32;
 
@@ -403,7 +508,7 @@ impl Judge {
                 // actually needs", so the judgement pipeline sees real
                 // early / on-time / late variation.
                 const DT_SCALE: f32 = 0.4;
-                let capped_dt = (prediction.dt * DT_SCALE).min(LIMIT_GOOD * 0.95);
+                let capped_dt = (prediction.dt * DT_SCALE).min(limits.good * 0.95);
                 // Signed jitter so the AI isn't always early: map the
                 // confidence (1 = sure, 0 = unsure) to a small offset in
                 // [-0.02, +0.02] s.
@@ -555,6 +660,7 @@ impl Judge {
             return;
         }
         let spd = res.config.speed;
+        let limits = JudgeLimits::from_resource(res);
 
         #[cfg(not(target_os = "windows"))]
         let uptime = get_uptime();
@@ -747,7 +853,14 @@ impl Judge {
                 continue;
             }
             let t = time_of(touch);
-            let mut closest = (None, X_DIFF_MAX, LIMIT_BAD, LIMIT_BAD + (X_DIFF_MAX / NOTE_WIDTH_RATIO_BASE - 1.).max(0.) * DIST_FACTOR);
+            // Best candidate: (line_id, note_id, abs_dt, signed_rel_time, is_tap_hold, manhattan)
+            let mut best: Option<(usize, u32, f32, f32, bool, f32)> = None;
+            let half_x_limit = if click { limits.click_half_x } else { limits.wide_half_x };
+            let max_scan_dt = if click {
+                limits.bad.max(limits.drag).max(limits.flick)
+            } else {
+                limits.flick
+            };
             for (line_id, ((line, pos), (idx, st))) in chart.lines.iter_mut().zip(pos.iter()).zip(self.notes.iter_mut()).enumerate() {
                 let Some(pos) = pos[id] else { continue; };
                 for id in &idx[*st..] {
@@ -755,72 +868,104 @@ impl Judge {
                     if !matches!(note.judge, JudgeStatus::NotJudged | JudgeStatus::PreJudge) {
                         continue;
                     }
-                    if !click && matches!(note.kind, NoteKind::Click | NoteKind::Hold { .. }) {
-                        continue;
+                    if click {
+                        if matches!(note.kind, NoteKind::Drag) && self.click_consumed_drags.contains(&(line_id, *id)) {
+                            continue;
+                        }
+                    } else {
+                        // Flick matching (`CheckFlick`) only considers unhit Flick notes.
+                        if !matches!(note.kind, NoteKind::Flick) || !matches!(note.judge, JudgeStatus::NotJudged) {
+                            continue;
+                        }
                     }
-                    let dt = (note.time - t) / spd;
-                    if dt >= closest.3 {
+                    // signed relative time: negative = Early (before note.time), positive = Late.
+                    let rel = (t - note.time) / spd;
+                    if -rel > max_scan_dt {
                         break;
                     }
-                    let dt = if dt < 0. { (dt + EARLY_OFFSET).min(0.).abs() } else { dt };
                     let x = &mut note.object.translation.0;
                     x.set_time(t);
-                    let dist = (x.now() - pos.x).abs();
-                    if dist > X_DIFF_MAX {
+                    let dx = (x.now() - pos.x).abs();
+                    if dx >= half_x_limit {
                         continue;
                     }
-                    if dt
-                        > if matches!(note.kind, NoteKind::Click) {
-                        LIMIT_BAD - LIMIT_PERFECT * (dist - 0.9).max(0.)
-                    } else {
-                        LIMIT_GOOD
-                    }
-                    {
-                        continue;
-                    }
-                    let dt = if matches!(note.kind, NoteKind::Flick | NoteKind::Drag) {
-                        dt + LIMIT_GOOD
-                    } else {
-                        dt
+                    let abs_dt = rel.abs();
+                    let in_time = match note.kind {
+                        NoteKind::Click | NoteKind::Hold { .. } => {
+                            if rel < 0.0 {
+                                abs_dt < limits.effective_bad(dx)
+                            } else {
+                                // Late Good + 1-frame Late Bad / delayed Miss window.
+                                abs_dt < limits.good + limits.frame_dt
+                            }
+                        }
+                        NoteKind::Drag => abs_dt <= limits.drag,
+                        NoteKind::Flick => abs_dt < limits.flick,
                     };
-                    let key = dt + (dist / NOTE_WIDTH_RATIO_BASE - 1.).max(0.) * DIST_FACTOR;
-                    if key < closest.3 {
-                        closest = (Some((line_id, *id)), dist, dt, key);
+                    if !in_time {
+                        continue;
+                    }
+                    let is_tap_hold = matches!(note.kind, NoteKind::Click | NoteKind::Hold { .. });
+                    let manhattan = limits.weighted_manhattan(dx, pos.y);
+                    let replaces = match best {
+                        None => true,
+                        Some((_, _, b_dt, _, b_tap_hold, b_man)) => {
+                            if (abs_dt - b_dt).abs() <= TIE_TIME_WINDOW {
+                                if is_tap_hold != b_tap_hold {
+                                    is_tap_hold
+                                } else {
+                                    manhattan < b_man
+                                }
+                            } else {
+                                abs_dt < b_dt
+                            }
+                        }
+                    };
+                    if replaces {
+                        best = Some((line_id, *id, abs_dt, rel, is_tap_hold, manhattan));
                     }
                 }
             }
-            if let (Some((line_id, id)), _, dt, _) = closest {
+            if let Some((line_id, id, dt, rel, _, _)) = best {
                 let line = &mut chart.lines[line_id];
                 if matches!(line.notes[id as usize].kind, NoteKind::Drag) {
+                    // Yellow-note protection: consumes this TouchDown and marks the
+                    // Drag so it can protect at most once without blocking Drag scoring.
+                    self.click_consumed_drags.insert((line_id, id));
                     debug!("reject by drag");
                     continue;
                 }
                 if click {
-                    // click & hold
                     let note = &mut line.notes[id as usize];
                     if matches!(note.kind, NoteKind::Flick) {
-                        continue; // to next loop
+                        // Red-note protection: consumes TouchDown without marking Flick,
+                        // so the same Flick can protect multiple times.
+                        continue;
                     }
-                    if dt <= LIMIT_GOOD || matches!(note.kind, NoteKind::Hold { .. }) {
-                        match note.kind {
-                            NoteKind::Click => {
+                    match note.kind {
+                        NoteKind::Click => {
+                            if dt < limits.good {
                                 note.judge = JudgeStatus::Judged;
-                                judgements.push((if dt <= LIMIT_PERFECT { Judgement::Perfect } else { Judgement::Good }, line_id, id, Some(t)));
+                                judgements.push((if dt < limits.perfect { Judgement::Perfect } else { Judgement::Good }, line_id, id, Some(t)));
+                            } else if matches!(note.judge, JudgeStatus::NotJudged) {
+                                note.judge = JudgeStatus::PreJudge;
+                                judgements.push((Judgement::Bad, line_id, id, None));
                             }
-                            NoteKind::Hold { .. } => {
-                                play_sfx(&mut res.sfx_click, &res.config);
-                                self.judgements.borrow_mut().push((t, line_id as _, id, Err(dt <= LIMIT_PERFECT)));
-                                note.judge = JudgeStatus::Hold(dt <= LIMIT_PERFECT, t, t, false, f32::INFINITY);
-                            }
-                            _ => unreachable!(),
-                        };
-                    } else {
-                        // prevent extra judgements
-                        if matches!(note.judge, JudgeStatus::NotJudged) {
-                            // keep the note after bad judgement
-                            line.notes[id as usize].judge = JudgeStatus::PreJudge;
-                            judgements.push((Judgement::Bad, line_id, id, None));
                         }
+                        NoteKind::Hold { .. } => {
+                            if rel > 0.0 && dt >= limits.good {
+                                // Late Good + 1-frame window triggers delayed Miss on Hold.
+                                note.judge = JudgeStatus::Judged;
+                                judgements.push((Judgement::Miss, line_id, id, None));
+                            } else {
+                                // Early Bad through Late Good: Hold never scores Bad (Early Bad -> Good).
+                                let perfect = dt < limits.perfect;
+                                play_sfx(&mut res.sfx_click, &res.config);
+                                self.judgements.borrow_mut().push((t, line_id as _, id, Err(perfect)));
+                                note.judge = JudgeStatus::Hold(perfect, t, t, false, f32::INFINITY);
+                            }
+                        }
+                        _ => unreachable!(),
                     }
                 } else {
                     // flick
@@ -852,14 +997,14 @@ impl Judge {
             {
                 let note = &mut chart.lines[line_id].notes[id as usize];
                 let dt = (t - note.time).abs() / spd;
-                if dt <= if matches!(note.kind, NoteKind::Click) { LIMIT_BAD } else { LIMIT_GOOD } {
+                if dt <= if matches!(note.kind, NoteKind::Click) { limits.bad } else { limits.good } {
                     match note.kind {
                         NoteKind::Click => {
                             note.judge = JudgeStatus::Judged;
                             judgements.push((
-                                if dt <= LIMIT_PERFECT {
+                                if dt <= limits.perfect {
                                     Judgement::Perfect
-                                } else if dt <= LIMIT_GOOD {
+                                } else if dt <= limits.good {
                                     Judgement::Good
                                 } else {
                                     Judgement::Bad
@@ -871,8 +1016,8 @@ impl Judge {
                         }
                         NoteKind::Hold { .. } => {
                             play_sfx(&mut res.sfx_click, &res.config);
-                            self.judgements.borrow_mut().push((t, line_id as _, id, Err(dt <= LIMIT_PERFECT)));
-                            note.judge = JudgeStatus::Hold(dt <= LIMIT_PERFECT, t, (t - note.time) / spd, false, f32::INFINITY);
+                            self.judgements.borrow_mut().push((t, line_id as _, id, Err(dt <= limits.perfect)));
+                            note.judge = JudgeStatus::Hold(dt <= limits.perfect, t, (t - note.time) / spd, false, f32::INFINITY);
                         }
                         _ => unreachable!(),
                     };
@@ -887,15 +1032,15 @@ impl Judge {
                 let note = &mut line.notes[*id as usize];
                 if let NoteKind::Hold { end_time, .. } = &note.kind {
                     if let JudgeStatus::Hold(.., ref mut pre_judge, ref mut up_time) = note.judge {
-                        if (*end_time - t) / spd <= LIMIT_BAD {
+                        if (*end_time - t) / spd <= limits.bad {
                             *pre_judge = true;
                             continue;
                         }
                         let x = &mut note.object.translation.0;
                         x.set_time(t);
                         let x = x.now();
-                        if self.key_down_count == 0 && !pos.iter().any(|it| it.map_or(false, |it| (it.x - x).abs() <= X_DIFF_MAX)) {
-                            if t > *up_time + UP_TOLERANCE {
+                        if self.key_down_count == 0 && !pos.iter().any(|it| it.map_or(false, |it| (it.x - x).abs() < limits.click_half_x)) {
+                            if t > *up_time + limits.hold_lift_grace() {
                                 note.judge = JudgeStatus::Judged;
                                 judgements.push((Judgement::Miss, line_id, *id, None));
                             } else if up_time.is_infinite() {
@@ -912,18 +1057,27 @@ impl Judge {
                 }
                 // process miss
                 let dt = (t - note.time) / spd;
-                if dt > LIMIT_BAD {
+                let miss_limit = match note.kind {
+                    NoteKind::Drag => limits.drag,
+                    NoteKind::Flick => limits.flick,
+                    NoteKind::Click | NoteKind::Hold { .. } => limits.good + limits.frame_dt,
+                };
+                if dt > miss_limit {
                     note.judge = JudgeStatus::Judged;
                     judgements.push((Judgement::Miss, line_id, *id, None));
                     continue;
                 }
-                if -dt > LIMIT_BAD {
+                if -dt > limits.bad.max(limits.drag).max(limits.flick) {
                     break;
                 }
                 if !matches!(note.kind, NoteKind::Drag) && (self.key_down_count == 0 || !matches!(note.kind, NoteKind::Flick)) {
                     continue;
                 }
                 let dt = dt.abs();
+                let note_window = if matches!(note.kind, NoteKind::Drag) { limits.drag } else { limits.flick };
+                if dt > note_window {
+                    continue;
+                }
                 let x = &mut note.object.translation.0;
                 x.set_time(t);
                 let x = x.now();
@@ -931,7 +1085,7 @@ impl Judge {
                     || pos.iter().any(|it| {
                     it.map_or(false, |it| {
                         let dx = (it.x - x).abs();
-                        dx <= X_DIFF_MAX && dt <= (LIMIT_BAD - LIMIT_PERFECT * (dx - 0.9).max(0.))
+                        dx < limits.wide_half_x
                     })
                 })
                 {
@@ -954,7 +1108,7 @@ impl Judge {
                     }
                 }
                 // TODO adjust
-                let ghost_t = t + LIMIT_GOOD;
+                let ghost_t = t + limits.good;
                 if matches!(note.kind, NoteKind::Click) {
                     if ghost_t < note.time {
                         break;

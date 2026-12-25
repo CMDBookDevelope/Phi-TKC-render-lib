@@ -393,6 +393,7 @@ macro_rules! reset {
         $self.bad_notes.clear();
         $self.judge.reset();
         $self.chart.reset();
+        $res.reset_frame_dts();
         $res.judge_line_color = Color::from_hex($res.res_pack.info.color_perfect_line);
         $self.music.pause()?;
         $self.music.seek_to(0.)?;
@@ -412,6 +413,7 @@ macro_rules! reset_speed {
         $self.bad_notes.clear();
         $self.judge.reset();
         $self.chart.reset();
+        $res.reset_frame_dts();
         $res.judge_line_color = Color::from_hex($res.res_pack.info.color_perfect_line);
         $self.music.pause();
         $self.music.seek_to(0.);
@@ -1634,6 +1636,7 @@ impl Scene for GameScene {
         let current_time = tm.now();
         let combo_anim = self.res.config.combo_anim;
         let delta_time = tm.delta_time() as f32;
+        self.res.record_frame_dt(delta_time);
         for counter in self.judgement_counters.iter_mut() {
             counter.update_alpha_anim(current_time);
         }
@@ -1975,6 +1978,9 @@ impl Scene for GameScene {
         if let Some(target) = res.hdr_line_target.as_mut() {
             target.begin_frame();
         }
+        if let Some(target) = res.hdr_judgment_zone_target.as_mut() {
+            target.begin_frame();
+        }
 
         let chart_onto = res
             .chart_target
@@ -2178,6 +2184,12 @@ impl Scene for GameScene {
             let line_target = self.res.hdr_line_target.as_mut().expect("HDR line target");
             line_target.map_hdr(&line_settings);
             let line_texture = line_target.output().texture;
+            let judgment_zone_texture = if let Some(zone_target) = self.res.hdr_judgment_zone_target.as_mut() {
+                zone_target.map_hdr(&self.res.config.hdr_settings.judgment_zone);
+                Some(zone_target.output().texture)
+            } else {
+                None
+            };
             if self.res.config.hand_split {
                 // These are fullscreen conversions, not chart draws: the chart
                 // model and camera must not affect either hand's mapping.
@@ -2192,6 +2204,9 @@ impl Scene for GameScene {
             set_camera(&Camera2D { zoom: vec2(1., asp), render_target: Some(scene_target.input()), ..Default::default() });
             clear_background(BLANK);
             draw_texture_ex(background_texture, -1., -ui.top, WHITE, DrawTextureParams { dest_size: Some(vec2(2., ui.top * 2.)), ..Default::default() });
+            if let Some(zone_texture) = judgment_zone_texture {
+                draw_texture_ex(zone_texture, -1., -ui.top, WHITE, DrawTextureParams { dest_size: Some(vec2(2., ui.top * 2.)), ..Default::default() });
+            }
             draw_texture_ex(line_texture, -1., -ui.top, WHITE, DrawTextureParams { dest_size: Some(vec2(2., ui.top * 2.)), ..Default::default() });
             draw_texture_ex(note_texture, -1., -ui.top, WHITE, DrawTextureParams { dest_size: Some(vec2(2., ui.top * 2.)), ..Default::default() });
             if self.res.config.hand_split {

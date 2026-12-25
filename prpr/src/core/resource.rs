@@ -444,6 +444,11 @@ pub struct Resource {
     pub last_vp: (i32, i32, i32, i32),
     pub note_width: f32,
     pub loading_progress: f32,
+    /// Rolling window of up to 10 recent frame delta times (seconds) for
+    /// Challenge Mode `0.5 * avg_frame_dt` compensation.
+    frame_dts: [f32; 10],
+    frame_dt_len: usize,
+    frame_dt_idx: usize,
 
     pub alpha: f32,
     pub judge_line_color: Color,
@@ -469,6 +474,7 @@ pub struct Resource {
     pub hdr_block_target: Option<MSRenderTarget>,
     pub hdr_line_target: Option<MSRenderTarget>,
     pub hdr_hit_target: Option<MSRenderTarget>,
+    pub hdr_judgment_zone_target: Option<MSRenderTarget>,
     pub hdr_hand_targets: [Option<MSRenderTarget>; 2],
     pub hdr_ui_target: Option<MSRenderTarget>,
     pub no_effect: bool,
@@ -611,6 +617,7 @@ impl Resource {
             hdr_block_target: None,
             hdr_line_target: None,
             hdr_hit_target: None,
+            hdr_judgment_zone_target: None,
             hdr_hand_targets: [None, None],
             hdr_ui_target: None,
             no_effect,
@@ -620,7 +627,39 @@ impl Resource {
 
             model_stack: vec![Matrix::identity()],
             loading_progress: 0.0,
+            frame_dts: [0.0; 10],
+            frame_dt_len: 0,
+            frame_dt_idx: 0,
         })
+    }
+
+    pub fn record_frame_dt(&mut self, dt: f32) {
+        if !dt.is_finite() || dt <= 0.0 {
+            return;
+        }
+        let clamped = dt.clamp(1.0 / 1000.0, 0.1);
+        self.frame_dts[self.frame_dt_idx] = clamped;
+        self.frame_dt_idx = (self.frame_dt_idx + 1) % self.frame_dts.len();
+        if self.frame_dt_len < self.frame_dts.len() {
+            self.frame_dt_len += 1;
+        }
+    }
+
+    pub fn reset_frame_dts(&mut self) {
+        self.frame_dts = [0.0; 10];
+        self.frame_dt_len = 0;
+        self.frame_dt_idx = 0;
+    }
+
+    /// Average frame duration over the last up to 10 frames (defaults to 1/60s
+    /// before the first frame is recorded).
+    #[inline]
+    pub fn avg_frame_dt(&self) -> f32 {
+        if self.frame_dt_len == 0 {
+            1.0 / 60.0
+        } else {
+            self.frame_dts[..self.frame_dt_len].iter().sum::<f32>() / self.frame_dt_len as f32
+        }
     }
 
     pub fn emit_at_origin(&mut self, rotation: f32, color: Color) {
@@ -687,6 +726,11 @@ impl Resource {
             } else if self.hdr_block_target.as_ref().map(MSRenderTarget::dimensions) != Some(size) {
                 self.hdr_block_target = Some(MSRenderTarget::new_hdr(size, 1));
             }
+            if !self.config.judgment_zone_display {
+                self.hdr_judgment_zone_target = None;
+            } else if self.hdr_judgment_zone_target.as_ref().map(MSRenderTarget::dimensions) != Some(size) {
+                self.hdr_judgment_zone_target = Some(MSRenderTarget::new_hdr(size, self.config.sample_count));
+            }
         } else {
             self.background_target = None;
             self.hdr_scene_target = None;
@@ -694,6 +738,7 @@ impl Resource {
             self.hdr_ui_target = None;
             self.hdr_line_target = None;
             self.hdr_hit_target = None;
+            self.hdr_judgment_zone_target = None;
             self.hdr_hand_targets = [None, None];
         }
         // The destination viewport is the only source of the canvas shape.
