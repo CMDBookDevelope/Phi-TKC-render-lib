@@ -20,6 +20,8 @@ use std::cell::RefCell;
 
 const MAX_COMPETITORS: usize = 64;
 const MAX_BLOCKS: usize = 24;
+const MAX_BATCH_VERTS: usize = 4096;
+const MAX_BATCH_INDICES: usize = 4096;
 
 /// Matches `closest.3` initial threshold in `Judge::update_gameplay`.
 const MAX_DIST_PENALTY: f32 = ((X_DIFF_MAX / NOTE_WIDTH_RATIO_BASE) - 1.0) * DIST_FACTOR;
@@ -211,18 +213,35 @@ struct ActiveNote {
     /// In gameplay (`!autoplay`), a `Click` that already triggered `Bad` (`PreJudge`)
     /// cannot trigger another `Bad` (`judge.rs` line 819).
     click_pre_judged: bool,
-    /// In gameplay (`!autoplay`), a `Drag` or `Flick` already in `PreJudge` has
-    /// already been hit (it still competes in `judge.rs` line 755 until `note.time`,
-    /// so it stays in `active_notes` as a competitor but hides its own zone).
-    already_pre_hit: bool,
 }
 
 struct ZoneMaterial {
     material: Material,
 }
 
+#[derive(Default)]
+struct ZoneScratch {
+    active_notes: Vec<ActiveNote>,
+    draw_indices: Vec<(usize, f32, Color)>,
+    competitors: Vec<(f32, f32, f32, f32)>,
+    batch_vertices: Vec<Vertex>,
+    batch_indices: Vec<u16>,
+}
+
 thread_local! {
     static ZONE_MATERIAL: RefCell<Option<ZoneMaterial>> = const { RefCell::new(None) };
+    static ZONE_SCRATCH: RefCell<ZoneScratch> = RefCell::new(ZoneScratch::default());
+}
+
+/// Compile and cache the masked judgment-zone pipeline during scene loading so
+/// the first frame with an active note never hitches in preview or gameplay.
+pub(crate) fn prewarm() {
+    ZONE_MATERIAL.with(|slot| {
+        let mut guard = slot.borrow_mut();
+        if guard.is_none() {
+            *guard = Some(create_material());
+        }
+    });
 }
 
 /// Release the thread-local judgment zone pipeline before GPU context teardown.
@@ -231,6 +250,9 @@ pub(crate) fn clear() {
         if let Some(mut zm) = slot.borrow_mut().take() {
             zm.material.delete();
         }
+    });
+    ZONE_SCRATCH.with(|slot| {
+        *slot.borrow_mut() = ZoneScratch::default();
     });
 }
 
@@ -305,6 +327,78 @@ fn strip_relation(t: &ActiveNote, c: &ActiveNote, t_max_key: f32) -> (bool, bool
     (true, false)
 }
 
+#[inline]
+fn clip_half_plane(
+    input: &[(f32, f32); 8],
+    in_len: usize,
+    nx: f32,
+    ny: f32,
+    c: f32,
+    output: &mut [(f32, f32); 8],
+) -> usize {
+    if in_len == 0 {
+        return 0;
+    }
+    let mut out_len = 0;
+    let mut prev = input[in_len - 1];
+    let mut prev_d = nx * prev.0 + ny * prev.1 + c;
+    let mut prev_in = prev_d <= 0.0;
+    for &curr in &input[..in_len] {
+        let curr_d = nx * curr.0 + ny * curr.1 + c;
+        let curr_in = curr_d <= 0.0;
+        if prev_in != curr_in {
+            let denom = prev_d - curr_d;
+            let t = if denom.abs() > 1e-7 { (prev_d / denom).clamp(0.0, 1.0) } else { 0.0 };
+            if out_len < 8 {
+                output[out_len] = (prev.0 + (curr.0 - prev.0) * t, prev.1 + (curr.1 - prev.1) * t);
+                out_len += 1;
+            }
+        }
+        if curr_in && out_len < 8 {
+            output[out_len] = curr;
+            out_len += 1;
+        }
+        prev = curr;
+        prev_d = curr_d;
+        prev_in = curr_in;
+    }
+    out_len
+}
+
+/// Exact intersection of the oriented strip `lo <= ux*x + uy*y <= hi` with the
+/// playable viewport rectangle `[-1, 1] x [-inv_aspect, +inv_aspect]`.
+#[inline]
+pub(crate) fn clip_strip_to_viewport(ux: f32, uy: f32, lo: f32, hi: f32, inv_aspect: f32) -> ([(f32, f32); 8], usize) {
+    let rect = [
+        (-1.0, -inv_aspect),
+        (1.0, -inv_aspect),
+        (1.0, inv_aspect),
+        (-1.0, inv_aspect),
+        (0.0, 0.0),
+        (0.0, 0.0),
+        (0.0, 0.0),
+        (0.0, 0.0),
+    ];
+    let mut mid = [(0.0, 0.0); 8];
+    let mid_len = clip_half_plane(&rect, 4, ux, uy, -hi, &mut mid);
+    let mut out = [(0.0, 0.0); 8];
+    let out_len = clip_half_plane(&mid, mid_len, -ux, -uy, lo, &mut out);
+    (out, out_len)
+}
+
+#[inline]
+fn flush_native_batch(vertices: &mut Vec<Vertex>, indices: &mut Vec<u16>) {
+    if vertices.is_empty() {
+        return;
+    }
+    let gl = unsafe { get_internal_gl() };
+    gl.quad_gl.texture(None);
+    gl.quad_gl.draw_mode(DrawMode::Triangles);
+    gl.quad_gl.geometry(vertices, indices);
+    vertices.clear();
+    indices.clear();
+}
+
 /// Render judgment zones for the current frame.
 ///
 /// Must be called inside `Chart::render`'s `(flip_x ? -1 : 1, -1)` model space,
@@ -335,151 +429,146 @@ pub(crate) fn draw(chart: &Chart, res: &Resource) {
     let time_lo = t - LIMIT_BAD * spd;
     let time_hi = t + LIMIT_BAD * spd;
 
-    // Collect every non-fake note currently inside the `[-220ms, +220ms]` window.
-    // We collect ALL note types (even unchecked ones) so they accurately participate
-    // in input priority competition (`TouchDown` / `Flick` stealing).
-    let mut active_notes: Vec<ActiveNote> = Vec::new();
-    for (line_id, line) in chart.lines.iter().enumerate() {
-        if line.notes.is_empty() {
-            continue;
-        }
-        let mut line_geom: Option<(f32, f32, f32, f32)> = None; // (cos_a, sin_a, world_x, world_y)
-        for (note_id, note) in line.notes.iter().enumerate() {
-            if note.fake {
+    ZONE_SCRATCH.with(|scratch_cell| {
+        let mut scratch = scratch_cell.borrow_mut();
+        let ZoneScratch {
+            active_notes,
+            draw_indices,
+            competitors,
+            batch_vertices,
+            batch_indices,
+        } = &mut *scratch;
+        active_notes.clear();
+        draw_indices.clear();
+        batch_vertices.clear();
+        batch_indices.clear();
+
+        // Collect every non-fake note currently inside the `[-220ms, +220ms]` window.
+        // We collect ALL note types (even unchecked ones) so they accurately participate
+        // in input priority competition (`TouchDown` / `Flick` stealing).
+        for (line_id, line) in chart.lines.iter().enumerate() {
+            if line.notes.is_empty() {
                 continue;
             }
-            if note.time < time_lo || note.time > time_hi {
+            let mut line_geom: Option<(f32, f32, f32, f32)> = None; // (cos_a, sin_a, world_x, world_y)
+            for (note_id, note) in line.notes.iter().enumerate() {
+                if note.fake {
+                    continue;
+                }
+                if note.time < time_lo || note.time > time_hi {
+                    continue;
+                }
+                if !autoplay && !matches!(note.judge, JudgeStatus::NotJudged | JudgeStatus::PreJudge) {
+                    continue;
+                }
+                let rel_time = (t - note.time) / spd;
+                if rel_time < -LIMIT_BAD || rel_time > LIMIT_BAD {
+                    continue;
+                }
+                let simple_kind = SimpleNoteKind::from_kind(&note.kind);
+                let click_pre_judged = !autoplay && simple_kind == SimpleNoteKind::Click && matches!(note.judge, JudgeStatus::PreJudge);
+                let eff_dt = effective_judge_dt(rel_time);
+                let base_key = eff_dt + simple_kind.competition_bonus();
+                let max_dt = if simple_kind == SimpleNoteKind::Click { LIMIT_BAD } else { LIMIT_GOOD };
+                let touch_down_eligible = eff_dt <= max_dt && base_key < INITIAL_CLOSEST_KEY;
+                let flick_eligible = matches!(simple_kind, SimpleNoteKind::Flick | SimpleNoteKind::Drag) && touch_down_eligible;
+                let bucket = classify_zone_bucket(&note.kind, rel_time);
+
+                // Skip notes that neither render nor compete in any input path.
+                // Note: Drag / Flick in `JudgeStatus::PreJudge` are still falling toward
+                // the judge line (committed at `t >= note.time`) and remain active in
+                // `judge.rs` line 755, so keep their zone visible until `Judged`.
+                let can_render = bucket.is_some_and(|b| {
+                    simple_kind.selected(config)
+                        && bucket_selected(b, config)
+                        && !(click_pre_judged && eff_dt > LIMIT_GOOD)
+                });
+                if !can_render && !touch_down_eligible {
+                    continue;
+                }
+
+                let (cos_a, sin_a, wx, wy) = *line_geom.get_or_insert_with(|| {
+                    let world_pos = line.cached_world_pos.unwrap_or_else(|| JudgeLine::fetch_pos(line, res, &chart.lines));
+                    let rad = line.object.rotation.sample_at(t).to_radians();
+                    let (s, c) = rad.sin_cos();
+                    (c, s, world_pos.x, world_pos.y)
+                });
+                let note_x = note.object.translation.0.sample_at(t);
+                let offset = cos_a * wx + sin_a * wy + note_x;
+
+                active_notes.push(ActiveNote {
+                    line_id,
+                    note_time: note.time,
+                    note_id,
+                    kind: simple_kind,
+                    cos_a,
+                    sin_a,
+                    offset,
+                    rel_time,
+                    eff_dt,
+                    base_key,
+                    touch_down_eligible,
+                    flick_eligible,
+                    bucket,
+                    click_pre_judged,
+                });
+            }
+        }
+
+        if active_notes.is_empty() {
+            return;
+        }
+
+        // Collect active BlockArea touch geometry once for the frame (matching `Judge::update_gameplay`).
+        let block_geometry: Vec<BlockTouchGeometry> = if chart.has_block_areas() {
+            chart.block_touch_geometry(t as f64, res.aspect_ratio)
+        } else {
+            Vec::new()
+        };
+        let block_count = block_geometry.len().min(MAX_BLOCKS);
+
+        let inv_aspect = res.inv_aspect_ratio;
+        let flip_x_sign = if config.flip_x() { -1.0_f32 } else { 1.0_f32 };
+
+        // Draw renderable notes ordered from lowest alpha to highest alpha so higher-priority
+        // / closer-to-0ms zones read clearly on top when multiple zones overlap.
+        for (idx, note) in active_notes.iter().enumerate() {
+            let Some(bucket) = note.bucket else { continue };
+            if !note.kind.selected(config) || !bucket_selected(bucket, config) {
                 continue;
             }
-            if !autoplay && !matches!(note.judge, JudgeStatus::NotJudged | JudgeStatus::PreJudge) {
+            if note.click_pre_judged && note.eff_dt > LIMIT_GOOD {
                 continue;
             }
-            let rel_time = (t - note.time) / spd;
-            if rel_time < -LIMIT_BAD || rel_time > LIMIT_BAD {
+            let alpha = compute_zone_alpha(note.rel_time, config) * res.alpha;
+            if alpha <= 1e-4 {
                 continue;
             }
-            let simple_kind = SimpleNoteKind::from_kind(&note.kind);
-            let click_pre_judged = !autoplay && simple_kind == SimpleNoteKind::Click && matches!(note.judge, JudgeStatus::PreJudge);
-            let already_pre_hit = !autoplay
-                && matches!(simple_kind, SimpleNoteKind::Drag | SimpleNoteKind::Flick)
-                && matches!(note.judge, JudgeStatus::PreJudge);
-            let eff_dt = effective_judge_dt(rel_time);
-            let base_key = eff_dt + simple_kind.competition_bonus();
-            let max_dt = if simple_kind == SimpleNoteKind::Click { LIMIT_BAD } else { LIMIT_GOOD };
-            let touch_down_eligible = eff_dt <= max_dt && base_key < INITIAL_CLOSEST_KEY;
-            let flick_eligible = matches!(simple_kind, SimpleNoteKind::Flick | SimpleNoteKind::Drag) && touch_down_eligible;
-            let bucket = classify_zone_bucket(&note.kind, rel_time);
-
-            // Skip notes that neither render nor compete in any input path.
-            let can_render = bucket.is_some_and(|b| {
-                simple_kind.selected(config)
-                    && bucket_selected(b, config)
-                    && !(click_pre_judged && eff_dt > LIMIT_GOOD)
-                    && !already_pre_hit
-            });
-            if !can_render && !touch_down_eligible {
-                continue;
-            }
-
-            let (cos_a, sin_a, wx, wy) = *line_geom.get_or_insert_with(|| {
-                let world_pos = line.cached_world_pos.unwrap_or_else(|| JudgeLine::fetch_pos(line, res, &chart.lines));
-                let rad = line.object.rotation.sample_at(t).to_radians();
-                let (s, c) = rad.sin_cos();
-                (c, s, world_pos.x, world_pos.y)
-            });
-            let note_x = note.object.translation.0.sample_at(t);
-            let offset = cos_a * wx + sin_a * wy + note_x;
-
-            active_notes.push(ActiveNote {
-                line_id,
-                note_time: note.time,
-                note_id,
-                kind: simple_kind,
-                cos_a,
-                sin_a,
-                offset,
-                rel_time,
-                eff_dt,
-                base_key,
-                touch_down_eligible,
-                flick_eligible,
-                bucket,
-                click_pre_judged,
-                already_pre_hit,
-            });
-        }
-    }
-
-    if active_notes.is_empty() {
-        return;
-    }
-
-    // Collect active BlockArea touch geometry once for the frame (matching `Judge::update_gameplay`).
-    let block_geometry: Vec<BlockTouchGeometry> = if chart.has_block_areas() {
-        chart.block_touch_geometry(t as f64, res.aspect_ratio)
-    } else {
-        Vec::new()
-    };
-    let block_count = block_geometry.len().min(MAX_BLOCKS);
-
-    let inv_aspect = res.inv_aspect_ratio;
-    let v_span = 1.0 + inv_aspect + 0.05;
-    let flip_x_sign = if config.flip_x() { -1.0_f32 } else { 1.0_f32 };
-
-    // Draw renderable notes ordered from lowest alpha to highest alpha so higher-priority
-    // / closer-to-0ms zones read clearly on top when multiple zones overlap.
-    let mut draw_indices: Vec<(usize, f32, Color)> = Vec::new();
-    for (idx, note) in active_notes.iter().enumerate() {
-        let Some(bucket) = note.bucket else { continue };
-        if !note.kind.selected(config) || !bucket_selected(bucket, config) {
-            continue;
-        }
-        if note.click_pre_judged && note.eff_dt > LIMIT_GOOD {
-            continue;
-        }
-        if note.already_pre_hit {
-            continue;
-        }
-        let alpha = compute_zone_alpha(note.rel_time, config) * res.alpha;
-        if alpha <= 1e-4 {
-            continue;
-        }
-        let mut color = bucket_base_color(bucket, res);
-        color.a = alpha;
-        draw_indices.push((idx, alpha, color));
-    }
-
-    if draw_indices.is_empty() {
-        return;
-    }
-    draw_indices.sort_by(|a, b| a.1.total_cmp(&b.1));
-
-    ZONE_MATERIAL.with(|slot| {
-        let mut guard = slot.borrow_mut();
-        let zm = guard.get_or_insert_with(create_material);
-        let mat = zm.material;
-
-        // Upload active block areas once for all zone draws this frame.
-        for (i, block) in block_geometry.iter().take(block_count).enumerate() {
-            let m = block.rotation.matrix();
-            let (cos_r, sin_r) = (m[(0, 0)], m[(1, 0)]);
-            mat.set_uniform(&format!("block_pos[{i}]"), vec4(block.center.x, block.center.y, cos_r, sin_r));
-            let signed_hx = if block.subtract { -block.half.x } else { block.half.x };
-            mat.set_uniform(
-                &format!("block_size[{i}]"),
-                vec4(signed_hx, block.half.y, block.inset_half.x, block.inset_half.y),
-            );
+            let mut color = bucket_base_color(bucket, res);
+            color.a = alpha;
+            draw_indices.push((idx, alpha, color));
         }
 
-        unsafe { get_internal_gl() }.flush();
-        gl_use_material(mat);
+        if draw_indices.is_empty() {
+            return;
+        }
+        draw_indices.sort_by(|a, b| a.1.total_cmp(&b.1));
 
-        let mut competitors: Vec<(f32, f32, f32, f32)> = Vec::with_capacity(MAX_COMPETITORS);
-        for (idx, _alpha, color) in draw_indices {
+        let mut masked_mat: Option<Material> = None;
+        let mut blocks_uploaded = false;
+        let mut using_custom = false;
+
+        for &(idx, _alpha, color) in draw_indices.iter() {
             let target = active_notes[idx];
+            let lo = target.offset - X_DIFF_MAX;
+            let hi = target.offset + X_DIFF_MAX;
+            let (poly, poly_len) = clip_strip_to_viewport(target.cos_a, target.sin_a, lo, hi, inv_aspect);
+            if poly_len < 3 {
+                continue;
+            }
+
             competitors.clear();
             let mut fully_occluded = false;
-
             if target.kind != SimpleNoteKind::Drag {
                 let t_max_key = (target.base_key + MAX_DIST_PENALTY).min(INITIAL_CLOSEST_KEY);
                 let is_flick = target.kind == SimpleNoteKind::Flick;
@@ -506,7 +595,7 @@ pub(crate) fn draw(chart: &Chart, res: &Resource) {
                     let key_base = cand.base_key + tie_bias;
                     // Deduplicate stacked notes on the exact same oriented strip.
                     let mut merged = false;
-                    for existing in &mut competitors {
+                    for existing in competitors.iter_mut() {
                         let same_dir = existing.0 * cand.cos_a + existing.1 * cand.sin_a;
                         if same_dir > 0.9999 && (existing.2 - cand.offset).abs() < 1e-4 {
                             if key_base < existing.3 {
@@ -524,6 +613,61 @@ pub(crate) fn draw(chart: &Chart, res: &Resource) {
 
             if fully_occluded {
                 continue;
+            }
+
+            // Fast native batched path: notes with no active competitors, no active
+            // BlockAreas, and full strip key eligibility (`base_key + MAX_DIST_PENALTY < INITIAL_CLOSEST_KEY`,
+            // which holds for all Drags and all Click/Hold notes with `eff_dt < LIMIT_BAD`)
+            // batch directly into `quad_gl`'s default untextured pipeline with zero
+            // custom shader switches or render-pass splits.
+            let key_can_clip_edges = target.kind != SimpleNoteKind::Drag
+                && target.base_key + MAX_DIST_PENALTY >= INITIAL_CLOSEST_KEY - 1e-5;
+            let needs_shader = block_count > 0 || !competitors.is_empty() || key_can_clip_edges;
+
+            if !needs_shader {
+                if using_custom {
+                    gl_use_default_material();
+                    using_custom = false;
+                }
+                let tri_indices = (poly_len - 2) * 3;
+                if batch_vertices.len() + poly_len > MAX_BATCH_VERTS || batch_indices.len() + tri_indices > MAX_BATCH_INDICES {
+                    flush_native_batch(batch_vertices, batch_indices);
+                }
+                let base = batch_vertices.len() as u16;
+                for &(px, py) in &poly[..poly_len] {
+                    batch_vertices.push(Vertex::new(px, py, 0.0, 0.0, 0.0, color));
+                }
+                for i in 1..(poly_len - 1) {
+                    batch_indices.push(base);
+                    batch_indices.push(base + i as u16);
+                    batch_indices.push(base + i as u16 + 1);
+                }
+                continue;
+            }
+
+            // Flush any preceding unoccluded batch in exact back-to-front order before
+            // submitting a shader-masked zone.
+            flush_native_batch(batch_vertices, batch_indices);
+
+            let mat = *masked_mat.get_or_insert_with(|| {
+                ZONE_MATERIAL.with(|slot| slot.borrow_mut().get_or_insert_with(create_material).material)
+            });
+            if !blocks_uploaded && block_count > 0 {
+                for (i, block) in block_geometry.iter().take(block_count).enumerate() {
+                    let m = block.rotation.matrix();
+                    let (cos_r, sin_r) = (m[(0, 0)], m[(1, 0)]);
+                    mat.set_uniform(&format!("block_pos[{i}]"), vec4(block.center.x, block.center.y, cos_r, sin_r));
+                    let signed_hx = if block.subtract { -block.half.x } else { block.half.x };
+                    mat.set_uniform(
+                        &format!("block_size[{i}]"),
+                        vec4(signed_hx, block.half.y, block.inset_half.x, block.inset_half.y),
+                    );
+                }
+                blocks_uploaded = true;
+            }
+            if !using_custom {
+                gl_use_material(mat);
+                using_custom = true;
             }
 
             if competitors.len() > MAX_COMPETITORS {
@@ -544,34 +688,28 @@ pub(crate) fn draw(chart: &Chart, res: &Resource) {
             mat.set_uniform("target_params", vec4(bonus, comp_count as f32, block_count as f32, flip_x_sign));
             mat.set_uniform("bounds_params", vec4(inv_aspect, X_DIFF_MAX, NOTE_WIDTH_RATIO_BASE, DIST_FACTOR));
 
-            // Build the oriented strip quad in chart space:
-            // u = (cos_a, sin_a) across strip width, v = (-sin_a, cos_a) along strip length.
-            let ux = target.cos_a;
-            let uy = target.sin_a;
-            let vx = -target.sin_a;
-            let vy = target.cos_a;
-            let lo = target.offset - X_DIFF_MAX;
-            let hi = target.offset + X_DIFF_MAX;
-            let p0 = (lo * ux - v_span * vx, lo * uy - v_span * vy);
-            let p1 = (hi * ux - v_span * vx, hi * uy - v_span * vy);
-            let p2 = (hi * ux + v_span * vx, hi * uy + v_span * vy);
-            let p3 = (lo * ux + v_span * vx, lo * uy + v_span * vy);
-
-            let vertices = [
-                Vertex::new(p0.0, p0.1, 0.0, p0.0, p0.1, color),
-                Vertex::new(p1.0, p1.1, 0.0, p1.0, p1.1, color),
-                Vertex::new(p2.0, p2.1, 0.0, p2.0, p2.1, color),
-                Vertex::new(p3.0, p3.1, 0.0, p3.0, p3.1, color),
-            ];
-            let indices: [u16; 6] = [0, 1, 2, 0, 2, 3];
+            let mut verts = [Vertex::new(0.0, 0.0, 0.0, 0.0, 0.0, color); 8];
+            for (i, &(px, py)) in poly[..poly_len].iter().enumerate() {
+                verts[i] = Vertex::new(px, py, 0.0, px, py, color);
+            }
+            let mut idxs = [0u16; 18];
+            let mut idx_len = 0;
+            for i in 1..(poly_len - 1) {
+                idxs[idx_len] = 0;
+                idxs[idx_len + 1] = i as u16;
+                idxs[idx_len + 2] = i as u16 + 1;
+                idx_len += 3;
+            }
             let gl = unsafe { get_internal_gl() };
             gl.quad_gl.texture(None);
             gl.quad_gl.draw_mode(DrawMode::Triangles);
-            gl.quad_gl.geometry(&vertices, &indices);
+            gl.quad_gl.geometry(&verts[..poly_len], &idxs[..idx_len]);
         }
 
-        unsafe { get_internal_gl() }.flush();
-        gl_use_default_material();
+        if using_custom {
+            gl_use_default_material();
+        }
+        flush_native_batch(batch_vertices, batch_indices);
     });
 }
 
@@ -733,5 +871,28 @@ mod tests {
         assert!((compute_zone_alpha(0.0, &cfg) - 0.8).abs() < 1e-5);
         assert!((compute_zone_alpha(0.11, &cfg) - 0.5).abs() < 1e-5);
         assert!((compute_zone_alpha(0.22, &cfg) - 0.2).abs() < 1e-5);
+    }
+
+    #[test]
+    fn clip_strip_matches_axis_aligned_and_rotated_viewport_bounds() {
+        let inv_aspect = 9.0 / 16.0;
+        let (poly, len) = clip_strip_to_viewport(1.0, 0.0, -0.2, 0.2, inv_aspect);
+        assert_eq!(len, 4);
+        for &(x, y) in &poly[..len] {
+            assert!(x >= -0.2 - 1e-5 && x <= 0.2 + 1e-5);
+            assert!(y >= -inv_aspect - 1e-5 && y <= inv_aspect + 1e-5);
+        }
+        let (off, off_len) = clip_strip_to_viewport(1.0, 0.0, 2.0, 2.5, inv_aspect);
+        assert_eq!(off_len, 0);
+        let _ = off;
+        let rad = (-95.0_f32).to_radians();
+        let (s, c) = rad.sin_cos();
+        let (rot_poly, rot_len) = clip_strip_to_viewport(c, s, -0.2, 0.2, inv_aspect);
+        assert!(rot_len >= 4 && rot_len <= 6);
+        for &(x, y) in &rot_poly[..rot_len] {
+            assert!(x.abs() <= 1.0 + 1e-4 && y.abs() <= inv_aspect + 1e-4);
+            let d = c * x + s * y;
+            assert!(d >= -0.2 - 1e-4 && d <= 0.2 + 1e-4);
+        }
     }
 }

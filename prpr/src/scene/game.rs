@@ -722,6 +722,9 @@ impl GameScene {
         } else {
             None
         };
+        if res.config.judgment_zone_display {
+            crate::core::prewarm_judgment_zone();
+        }
 
         Ok(Self {
             should_exit: false,

@@ -34,7 +34,7 @@ mod chart;
 pub use chart::{Chart, ChartExtra, ChartSettings};
 
 mod judgment_zone;
-pub(crate) use judgment_zone::clear as clear_judgment_zone;
+pub(crate) use judgment_zone::{clear as clear_judgment_zone, prewarm as prewarm_judgment_zone};
 
 pub mod rhythm;
 mod rhythm_tempo;
