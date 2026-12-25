@@ -480,6 +480,21 @@ impl GameScene {
         Ok((chart, bytes, format))
     }
 
+    fn blit_scene(&self, texture: Texture2D, top: f32) {
+        if self.res.config.transparent_background || self.res.config.hdr_output {
+            clear_background(BLANK);
+        }
+        let params = DrawTextureParams {
+            dest_size: Some(vec2(2., top * 2.)),
+            ..Default::default()
+        };
+        if let Some(blit) = &self.premultiplied_blit {
+            blit.draw(texture, -1., -top, WHITE, params);
+        } else {
+            draw_texture_ex(texture, -1., -top, WHITE, params);
+        }
+    }
+
     fn draw_judgement_counters(&self, ui: &mut Ui, tm: &TimeManager, _base_x: f32, base_y: f32) {
         if !self.res.config.chart_debug {
             return;
@@ -1954,9 +1969,8 @@ impl Scene for GameScene {
 
     fn render(&mut self, tm: &mut TimeManager, ui: &mut Ui, target: Option<RenderTarget>) -> Result<()> {
         self.res.camera.render_target = target;
-        // 噪域 normally sits above the chart but below the HUD. `blockAreaUi`
-        // flips the last two layers, drawing the HUD on the screen after the
-        // 噪域 pass instead of into the chart target.
+        // With blockAreaUi, draw the HUD after SDR blocks and local effects
+        // but before global effects. Otherwise it is part of the block input.
         let has_block_effect = self.res.config.ui_block_area && self.chart.has_block_areas();
         let ui_above_block = has_block_effect && self.res.config.block_area_ui;
         let res = &mut self.res;
@@ -2278,71 +2292,69 @@ impl Scene for GameScene {
             }
         }
 
-        // Block areas need the resolved scene even with MSAA=1 and ordinary
-        // chart effects disabled. The target's existence expresses that need.
-        if self.res.chart_target.is_some() {
-            if let Some(target) = &self.res.chart_target {
-                self.gl.flush();
-                self.gl.quad_gl.viewport(None);
-                set_camera(&Camera2D {
-                    zoom: vec2(1., asp),
-                    render_target: self.res.camera.render_target,
-                    viewport: Some(ui.viewport),
-                    ..Default::default()
-                });
+        // Effect::render samples chart_target and swaps its two textures.
+        // Keep SDR blocks and hits in that chain until the last active pass.
+        // Frames without effects can still go directly to the destination.
+        let post_blocks = has_block_effect
+            && !self.res.config.hdr_output
+            && !self.res.no_effect
+            && self.chart.extra.effects.iter().chain(&self.effects).any(|e| e.is_active(&self.res));
+        if let Some(target) = self.res.chart_target.as_mut() {
+            self.gl.flush();
+            let texture = target.output().texture;
+            let (destination, viewport) = if post_blocks {
+                target.swap();
+                (Some(target.output()), None)
+            } else {
+                (self.res.camera.render_target, Some(ui.viewport))
+            };
+            set_camera(&Camera2D {
+                zoom: vec2(1., asp),
+                render_target: destination,
+                viewport,
+                ..Default::default()
+            });
 
-                if !has_block_effect || !self.res.config.hdr_output {
-                    if self.res.config.transparent_background || self.res.config.hdr_output {
-                        clear_background(BLANK);
-                    }
-                    let source_texture = hdr_scene_texture.unwrap_or(target.output().texture);
-                    let params = DrawTextureParams {
-                        dest_size: Some(vec2(2., ui.top * 2.)),
-                        ..Default::default()
-                    };
-                    if let Some(blit) = &self.premultiplied_blit {
-                        blit.draw(source_texture, -1., -ui.top, WHITE, params);
-                    } else {
-                        draw_texture_ex(source_texture, -1., -ui.top, WHITE, params);
-                    }
-                }
-
-                // 噪域 (`blockAreaList`) runs as a post pass over the resolved
-                // chart target: the shader samples that texture for refraction,
-                // so it has to be drawn after the blit above.
-                if has_block_effect && !self.res.config.hdr_output {
-                    let zones = self.chart.block_effect_zones(&self.res);
-                    let texture = target.output().texture;
-                    crate::core::draw_block_effect_with_touches(
-                        &zones,
-                        self.res.aspect_ratio,
-                        (texture.width() as i32, texture.height() as i32, texture.width() as i32, texture.height() as i32),
-                        texture,
-                        tm.now() as f32,
-                        (-1., -ui.top, 2., ui.top * 2.),
-                        block_touches,
-                        self.res.config.block_area_simple,
-                        interactive_blocks && !self.chart.has_visible_rpe_block_effect(self.res.time as f64),
-                    );
-                    self.chart
-                        .draw_rpe_block_effect(texture, self.res.time as f64, self.res.aspect_ratio, (-1., -ui.top, 2., ui.top * 2.));
-                    // Compose the live glow after RPEN's full-screen effects.
-                    if interactive_blocks && self.chart.has_visible_rpe_block_effect(self.res.time as f64) {
-                        crate::core::draw_block_touch_overlay((-1., -ui.top, 2., ui.top * 2.));
-                    }
-                }
+            if !has_block_effect || !self.res.config.hdr_output {
+                self.blit_scene(hdr_scene_texture.unwrap_or(texture), ui.top);
             }
+
+            // 噪域 (`blockAreaList`) runs as a post pass over the resolved
+            // chart target: the shader samples that texture for refraction,
+            // so it has to be drawn after the blit above.
             if has_block_effect && !self.res.config.hdr_output {
+                let zones = self.chart.block_effect_zones(&self.res);
+                crate::core::draw_block_effect_with_touches(
+                    &zones,
+                    self.res.aspect_ratio,
+                    (texture.width() as i32, texture.height() as i32, texture.width() as i32, texture.height() as i32),
+                    texture,
+                    tm.now() as f32,
+                    (-1., -ui.top, 2., ui.top * 2.),
+                    block_touches,
+                    self.res.config.block_area_simple,
+                    interactive_blocks && !self.chart.has_visible_rpe_block_effect(self.res.time as f64),
+                );
+                self.chart
+                    .draw_rpe_block_effect(texture, self.res.time as f64, self.res.aspect_ratio, (-1., -ui.top, 2., ui.top * 2.));
+                // Compose the live glow after RPEN's full-screen effects.
+                if interactive_blocks && self.chart.has_visible_rpe_block_effect(self.res.time as f64) {
+                    crate::core::draw_block_touch_overlay((-1., -ui.top, 2., ui.top * 2.));
+                }
+
                 // Replay the layers that must sit above 噪域, then the HUD.
                 // Chart-space content uses the same flipped camera as the chart
                 // target; the blit flips, so the screen equivalent keeps the
                 // negative y zoom.
                 let chart_ratio = self.current_chart_ratio;
                 if self.res.config.particle {
+                    // Particle passes fall back to the window size when the
+                    // viewport is None. Match the notes' projection and use
+                    // target-local coordinates for offscreen composition.
                     set_camera(&Camera2D {
-                        zoom: vec2(chart_ratio, -asp),
-                        viewport: Some(ui.viewport),
-                        render_target: self.res.camera.render_target,
+                        zoom: vec2_asp,
+                        viewport: if post_blocks { chart_target_vp } else { Some(vp) },
+                        render_target: destination,
                         ..Default::default()
                     });
                     // This replay draws directly over the resolved block pass;
@@ -2353,32 +2365,54 @@ impl Scene for GameScene {
                         self.res.emitter.draw(dt);
                     }
                 }
-                if !self.res.no_effect {
-                    // Chart effects are authored in a +y camera.
+                if post_blocks {
+                    set_camera(&Camera2D {
+                        zoom: vec2(1., asp),
+                        viewport,
+                        render_target: destination,
+                        ..Default::default()
+                    });
+                    for effect in &self.chart.extra.effects {
+                        effect.render(&mut self.res);
+                    }
+                }
+                // Follow the current output even after an odd number of passes.
+                let hud_target = if post_blocks {
+                    Some(self.res.chart_target.as_ref().unwrap().output())
+                } else {
+                    destination
+                };
+                if ui_above_block {
+                    set_camera(&Camera2D {
+                        zoom: vec2(chart_ratio, -asp),
+                        viewport,
+                        render_target: hud_target,
+                        ..Default::default()
+                    });
+                    self.ui(ui, tm, None)?;
+                }
+                if post_blocks && !self.effects.is_empty() {
+                    set_camera(&Camera2D {
+                        zoom: vec2(1., asp),
+                        viewport,
+                        render_target: hud_target,
+                        ..Default::default()
+                    });
+                    for effect in &self.effects {
+                        effect.render(&mut self.res);
+                    }
+                }
+                if post_blocks {
                     set_camera(&Camera2D {
                         zoom: vec2(1., asp),
                         viewport: Some(ui.viewport),
                         render_target: self.res.camera.render_target,
                         ..Default::default()
                     });
-                    for effect in &self.chart.extra.effects {
-                        effect.render(&mut self.res);
-                    }
-                    if !self.effects.is_empty() {
-                        self.gl.flush();
-                        for e in &self.effects {
-                            e.render(&mut self.res);
-                        }
-                    }
+                    let output = self.res.chart_target.as_ref().unwrap().output();
+                    self.blit_scene(output.texture, ui.top);
                 }
-                if ui_above_block && !self.res.config.hdr_output {
-                    set_camera(&Camera2D {
-                        zoom: vec2(chart_ratio, -asp),
-                        viewport: Some(ui.viewport),
-                        render_target: self.res.camera.render_target,
-                        ..Default::default()
-                    });
-                    self.ui(ui, tm, None)?;
+                if ui_above_block {
                     set_camera(&Camera2D {
                         zoom: vec2(1., -asp),
                         viewport: Some(ui.viewport),
